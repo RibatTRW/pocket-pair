@@ -58,6 +58,10 @@ Panel {
 
   property string confirmRevokeId: ""
   property bool confirmSwitch: false
+  // A subnet recorded before 1.2.3 is asked about only after a close: keep or
+  // remove its two rules. Removing needs a second, explicit confirmation.
+  property bool legacyChoice: false
+  property string confirmLegacyRemove: ""
 
   onOpenedChanged: {
     if (!engine) return
@@ -69,6 +73,8 @@ Panel {
       engine.dismissPair()
       confirmRevokeId = ""
       detailsOpen = false
+      legacyChoice = false
+      confirmLegacyRemove = ""
     }
   }
 
@@ -642,7 +648,10 @@ Panel {
                   cursorShape: Qt.PointingHandCursor
                   onClicked: if (root.engine) {
                     root.confirmSwitch = false
-                    if (modelData.close) root.engine.closeFirewall()
+                    if (modelData.close) {
+                      root.engine.closeFirewall()
+                      if (root.engine.legacySubnets.length > 0) root.legacyChoice = true
+                    }
                     root.engine.setNetwork("tailscale")
                   }
                 }
@@ -753,9 +762,87 @@ Panel {
             }
           }
 
+          // A subnet recorded before 1.2.3: the record does not say whether
+          // Pocket Pair added its two rules, so the close leaves them and asks.
+          Repeater {
+            model: root.engine && root.legacyChoice && !root.confirmSwitch && !root.showingQr
+              && root.pairState !== "starting" && !root.showingDetails ? root.engine.legacySubnets : []
+
+            delegate: Column {
+              id: legacyRow
+              required property string modelData
+              readonly property var choice: Model.legacyChoice(modelData)
+              readonly property bool confirming: root.confirmLegacyRemove === modelData
+              width: parent ? parent.width : 0
+              spacing: 4
+
+              Text {
+                width: parent.width
+                wrapMode: Text.Wrap
+                text: legacyRow.confirming ? legacyRow.choice.confirm : legacyRow.choice.notice
+                color: legacyRow.confirming ? Color.urgent : root.dimColor
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                textFormat: Text.PlainText
+              }
+
+              Repeater {
+                model: legacyRow.choice.rules
+
+                delegate: Text {
+                  required property string modelData
+                  width: parent ? parent.width : 0
+                  wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                  text: modelData
+                  color: root.textColor
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  textFormat: Text.PlainText
+                }
+              }
+
+              Repeater {
+                model: legacyRow.confirming
+                  // Cancel comes first, where "Remove both rules…" was, so a
+                  // double click never confirms.
+                  ? [{ label: legacyRow.choice.cancel, act: "cancel" }, { label: legacyRow.choice.confirmYes, act: "remove" }]
+                  : [{ label: legacyRow.choice.remove, act: "ask" }, { label: legacyRow.choice.keep, act: "keep" }]
+
+                delegate: Text {
+                  required property var modelData
+                  width: parent ? parent.width : 0
+                  text: modelData.label
+                  color: modelData.act === "remove" ? Color.urgent : Color.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.underline: legacyHover.containsMouse
+                  textFormat: Text.PlainText
+
+                  MouseArea {
+                    id: legacyHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    // Read first: changing confirmLegacyRemove rebuilds this
+                    // Repeater, and this delegate with it.
+                    onClicked: if (root.engine) {
+                      var subnet = legacyRow.modelData
+                      var act = modelData.act
+                      var engine = root.engine
+                      root.confirmLegacyRemove = act === "ask" ? subnet : ""
+                      if (act === "remove") engine.removeLegacyRules(subnet)
+                      else if (act === "keep") engine.keepLegacyRules(subnet)
+                    }
+                  }
+                }
+              }
+            }
+          }
+
           Text {
             visible: root.engine && root.engine.canCloseFirewall && !root.confirmSwitch && !root.showingQr
               && root.pairState !== "starting" && !root.showingDetails
+              && !(root.legacyChoice && root.engine.firewallCloseFixes.length === 0)
             width: parent.width
             text: "close the firewall again"
             color: Color.muted
@@ -769,7 +856,10 @@ Panel {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: if (root.engine) root.engine.closeFirewall()
+              onClicked: if (root.engine) {
+                root.engine.closeFirewall()
+                if (root.engine.legacySubnets.length > 0) root.legacyChoice = true
+              }
             }
           }
         }

@@ -338,17 +338,23 @@ test("every ufw command is scoped to a subnet; none opens to everyone or forward
 })
 
 test("close the firewall again: each recorded rule, each forgotten after it, the open mark after the first", () => {
-  const fixes = M.closeFixes(M.parseRecord("192.168.1.0/24 ssh,192.168.1.0/24 mosh,192.168.1.0/24 open,192.168.50.0/24"))
-  assert.deepEqual(fixes.map(f => f.id), ["fw-ssh-close", "fw-open-close", "fw-mosh-close", "fw-ssh-close", "fw-mosh-close", "fw-note-close"])
+  const record = M.parseRecord("192.168.1.0/24 ssh,192.168.1.0/24 mosh,192.168.1.0/24 open,192.168.50.0/24")
+  const fixes = M.closeFixes(record)
+  assert.deepEqual(fixes.map(f => f.id), ["fw-ssh-close", "fw-open-close", "fw-mosh-close"])
   assert.equal(fixes[1].cmd, 'sed -i "\\|^192\\.168\\.1\\.0/24 open\\$|d" ~/.local/state/pocket-pair/lan-subnets')
   assert.ok(fixes[0].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 ssh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
   assert.ok(fixes[2].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 mosh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
-  // A line from before 1.2.3 stands for both rules, and is forgotten once, after both.
-  assert.doesNotMatch(fixes[3].cmd + fixes[4].cmd, /sed -i/)
-  assert.equal(fixes[5].cmd, 'sed -i "\\|^192\\.168\\.50\\.0/24\\$|d" ~/.local/state/pocket-pair/lan-subnets')
   assert.deepEqual(fixes.map(f => ufwCommands(f.cmd)).filter(Boolean), [
     "ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp",
-    "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp",
+    "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp"
+  ])
+  // A line from before 1.2.3 is not closed here: it waits for the user's choice.
+  assert.deepEqual(M.legacySubnets(record), ["192.168.50.0/24"])
+  const remove = M.legacyRemoveFixes("192.168.50.0/24")
+  assert.deepEqual(remove.map(f => f.id), ["fw-ssh-close", "fw-mosh-close", "fw-note-close"])
+  assert.doesNotMatch(remove[0].cmd + remove[1].cmd, /sed -i/)
+  assert.equal(remove[2].cmd, 'sed -i "\\|^192\\.168\\.50\\.0/24\\$|d" ~/.local/state/pocket-pair/lan-subnets')
+  assert.deepEqual(remove.map(f => ufwCommands(f.cmd)).filter(Boolean), [
     "ufw delete allow from 192.168.50.0/24 to any port 22 proto tcp",
     "ufw delete allow from 192.168.50.0/24 to any port 60000:61000 proto udp"
   ])
@@ -380,8 +386,9 @@ test("open, then switch to Tailscale: the record still offers closing it", () =>
   const checks = build({ lan_subnets: "192.168.1.0/24" })
   assert.deepEqual(checks.openSubnets, ["192.168.1.0/24"])
   assert.equal(M.nextStep(checks, [], "tailscale").kind, "pair")
-  // A record from before 1.2.3 is closed exactly as before: both rules, then the line.
-  assert.deepEqual(M.closeFixes(checks.firewallRecord).map(f => f.id), ["fw-ssh-close", "fw-mosh-close", "fw-note-close"])
+  // A record from before 1.2.3 is not closed by the ordinary close; it is offered as a choice.
+  assert.deepEqual(M.closeFixes(checks.firewallRecord), [])
+  assert.deepEqual(M.legacySubnets(checks.firewallRecord), ["192.168.1.0/24"])
 })
 
 test("open, then change network: the old subnet stays recorded and the new one is opened too", () => {
@@ -424,7 +431,7 @@ function firewallRig({ rules = [], record } = {}) {
   mkdirSync(join(dir, "etc/ufw"), { recursive: true })
   writeFileSync(join(dir, "etc/ufw/user.rules"), "*filter\n### RULES ###\n" + rules.map(r => "\n### tuple ### " + r + "\n").join(""))
   writeFileSync(join(bin, "ufw"), FAKE_UFW, { mode: 0o755 })
-  writeFileSync(join(bin, "sudo"), `#!/bin/bash\n[ -n "$FAKE_SUDO_DENY" ] && { echo "sudo: a password is required" >&2; exit 1; }\n`
+  writeFileSync(join(bin, "sudo"), `#!/bin/bash\necho "sudo $*" >> "${dir}/sudo-calls"\n[ -n "$FAKE_SUDO_DENY" ] && { echo "sudo: a password is required" >&2; exit 1; }\n`
     + `args=(); for a in "$@"; do case $a in /etc/*) args+=("${dir}$a");; *) args+=("$a");; esac; done\n`
     + `case \${args[0]} in grep|ufw) exec "\${args[@]}";; *) echo "unexpected sudo $*" >&2; exit 99;; esac\n`, { mode: 0o755 })
   const recordFile = join(dir, ".local/state/pocket-pair/lan-subnets")
@@ -437,8 +444,8 @@ function firewallRig({ rules = [], record } = {}) {
     dir,
     run(fixes, { fail = "", hup = "", crash = "", sudoDeny = false } = {}) {
       try {
-        execFileSync("rm", ["-f", join(dir, "calls")])
-        const out = execFileSync("bash", ["-c", M.fixScript(fixes)], {
+        execFileSync("rm", ["-f", join(dir, "calls"), join(dir, "sudo-calls")])
+        const out = execFileSync("bash", ["-c", typeof fixes === "string" ? fixes : M.fixScript(fixes)], {
           env: { ...env, FAKE_UFW_FAIL: fail, FAKE_UFW_HUP: hup, FAKE_UFW_CRASH: crash, FAKE_SUDO_DENY: sudoDeny ? "1" : "" }, stdio: ["ignore", "pipe", "pipe"] })
         return { rc: 0, out: out.toString(), calls: rig.calls() }
       } catch (e) { return { rc: e.status, signal: e.signal, out: e.stdout.toString() + e.stderr.toString(), calls: rig.calls() } }
@@ -446,10 +453,14 @@ function firewallRig({ rules = [], record } = {}) {
     rules: () => readFileSync(join(dir, "etc/ufw/user.rules"), "utf8").split("\n").filter(l => l.startsWith("### tuple ### ")).map(l => l.slice(14)),
     record: () => existsSync(recordFile) ? readFileSync(recordFile, "utf8").split("\n").filter(Boolean) : [],
     calls: () => existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8") : "",
+    sudoCalls: () => existsSync(join(dir, "sudo-calls")) ? readFileSync(join(dir, "sudo-calls"), "utf8") : "",
     // What the panel reads back: the check script's own line for the record.
     checks: () => build({ lan_subnets: execFileSync("bash", ["-c", 'paste -sd, "$HOME/.local/state/pocket-pair/lan-subnets" 2>/dev/null || true'], { env }).toString().trim() }),
     open: (subnet = "192.168.1.0/24", opts) => rig.run(M.firewallFixes(subnet).slice(1), opts),
     close: (opts) => rig.run(M.closeFixes(rig.checks().firewallRecord), opts),
+    // The two choices for a subnet recorded before 1.2.3.
+    removeLegacy: (subnet = "192.168.1.0/24", opts) => rig.run(M.legacyRemoveFixes(subnet), opts),
+    keepLegacy: (subnet = "192.168.1.0/24", opts) => rig.run(M.legacyKeepScript(subnet), opts),
     done: () => rmSync(dir, { recursive: true })
   }
   return rig
@@ -646,25 +657,6 @@ test("firewall: rules that cannot be read stop the step before anything is added
   }
 })
 
-test("firewall: a record from before 1.2.3 is closed as before, both rules, and forgotten only after both are gone", () => {
-  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n" })
-  try {
-    assert.equal(r.checks().firewallOpen, true)
-    const failed = r.close({ fail: "delete 60000:61000" })
-    assert.notEqual(failed.rc, 0)
-    assert.deepEqual(r.rules(), [MOSH_RULE])
-    assert.deepEqual(r.record(), ["192.168.1.0/24"])
-    assert.equal(r.checks().firewallOpen, true)
-    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
-    // Closing again skips the SSH rule that is already gone.
-    const closed = r.close()
-    assert.equal(closed.rc, 0, closed.out)
-    assert.equal(closed.calls, "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n")
-    assert.deepEqual(r.rules(), [])
-    assert.deepEqual(r.record(), [])
-  } finally { r.done() }
-})
-
 test("firewall: a close stopped before any rule is removed keeps the open mark", () => {
   for (const stop of [{ sudoDeny: true }, { fail: "delete 22" }, { hup: "delete 22" }]) {
     const how = JSON.stringify(stop)
@@ -715,6 +707,201 @@ test("firewall: two subnets are recorded side by side and both are closed", () =
     assert.deepEqual(r.rules(), ["allow tcp 22 0.0.0.0/0 any 10.0.0.0/24 in"])
     assert.deepEqual(r.record(), [])
   } finally { r.done() }
+})
+
+// A record from before 1.2.3 is a bare subnet: it does not say whether Pocket
+// Pair added either rule. Here the user's own SSH rule (with a comment) sits
+// next to the Mosh rule.
+const MINE_SSH = SSH_RULE + " comment=6d696e65"
+
+test("firewall: closing a record from before 1.2.3 deletes nothing and keeps the record", () => {
+  const r = firewallRig({ rules: [MINE_SSH, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    assert.deepEqual(M.closeFixes(r.checks().firewallRecord), [])
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.equal(closed.calls, "")
+    assert.equal(r.sudoCalls(), "")
+    assert.deepEqual(r.rules(), [MINE_SSH, MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    // What the panel reports is unchanged: open, and the close (with its choice) still offered.
+    assert.equal(r.checks().firewallOpen, true)
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
+    assert.deepEqual(M.legacySubnets(r.checks().firewallRecord), ["192.168.1.0/24"])
+  } finally { r.done() }
+})
+
+test("firewall: a record from before 1.2.3, removed by choice: both rules go, then the record", () => {
+  const r = firewallRig({ rules: [MINE_SSH, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    const script = M.fixScript(M.legacyRemoveFixes("192.168.1.0/24"), M.legacyRemoveHeading("192.168.1.0/24"))
+    // The exact ufw delete commands are printed before anything asks for a password.
+    for (const cmd of ["sudo ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp",
+      "sudo ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp"]) {
+      assert.ok(script.indexOf(cmd) >= 0 && script.indexOf(cmd) < script.indexOf("sudo grep"), cmd)
+    }
+    assert.match(script, /^echo 'Pocket Pair will remove both firewall rules for 192\.168\.1\.0\/24, as you chose:'/)
+    const removed = r.removeLegacy()
+    assert.equal(removed.rc, 0, removed.out)
+    assert.equal(removed.calls, "ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp\n"
+      + "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n")
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+    assert.deepEqual(r.checks().openSubnets, [])
+    assert.equal(r.checks().firewallOpen, false)
+  } finally { r.done() }
+  // Only what is there is deleted: a rule already gone is skipped.
+  const gone = firewallRig({ rules: [MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    const removed = gone.removeLegacy()
+    assert.equal(removed.rc, 0, removed.out)
+    assert.equal(removed.calls, "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n")
+    assert.deepEqual(gone.record(), [])
+  } finally { gone.done() }
+})
+
+test("firewall: a record from before 1.2.3, kept by choice: only the record goes, with no root and no ufw", () => {
+  const r = firewallRig({ rules: [MINE_SSH, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    const kept = r.keepLegacy("192.168.1.0/24", { sudoDeny: true })
+    assert.equal(kept.rc, 0, kept.out)
+    assert.equal(kept.calls, "")
+    assert.equal(r.sudoCalls(), "")
+    assert.doesNotMatch(M.legacyKeepScript("192.168.1.0/24").replace(/echo '[^']*'/g, ""), /sudo|ufw/)
+    assert.deepEqual(r.rules(), [MINE_SSH, MOSH_RULE])
+    assert.deepEqual(r.record(), [])
+    assert.match(kept.out, /Both rules stay in the firewall, and Pocket Pair will not remove them\./)
+    assert.ok(kept.out.includes("To remove them later by hand:\n"
+      + "  sudo ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp\n"
+      + "  sudo ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n"), kept.out)
+    // Nothing is left on record, so nothing is offered to close.
+    assert.deepEqual(r.checks().openSubnets, [])
+  } finally { r.done() }
+})
+
+test("firewall: after keeping, the firewall step finds both rules as the user's own and leaves them", () => {
+  const r = firewallRig({ rules: [MINE_SSH, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    assert.equal(r.keepLegacy().rc, 0)
+    const checks = r.checks()
+    assert.equal(checks.firewallOpen, false)
+    assert.equal(M.nextStep(checks, [], "lan").label, "Open firewall for your home network")
+    const opened = r.run(M.nextStep(checks, [], "lan").fixes.slice(1))
+    assert.equal(opened.rc, 0, opened.out)
+    assert.equal(opened.calls, "")
+    assert.match(opened.out, /A firewall rule of your own for SSH from 192\.168\.1\.0\/24 is already there/)
+    assert.match(opened.out, /A firewall rule of your own for Mosh from 192\.168\.1\.0\/24 is already there/)
+    assert.deepEqual(r.record(), ["192.168.1.0/24 open"])
+    assert.equal(r.checks().firewallOpen, true)
+    // Closing now only forgets the open mark; both rules stay.
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.equal(closed.calls, "")
+    assert.deepEqual(r.rules(), [MINE_SSH, MOSH_RULE])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("firewall: switching to Tailscale and closing first leaves a record from before 1.2.3 to the user's choice", () => {
+  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    const checks = r.checks()
+    // The panel asks before switching whenever anything is on record ...
+    assert.deepEqual(checks.openSubnets, ["192.168.1.0/24"])
+    // ... and "Close the firewall, then switch" runs the ordinary close, which has nothing to delete.
+    assert.deepEqual(M.closeFixes(checks.firewallRecord), [])
+    assert.equal(r.close().calls, "")
+    assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE])
+    // In Tailscale mode the record is still there, with the choice offered.
+    assert.equal(M.nextStep(r.checks(), [], "tailscale").kind, "pair")
+    assert.deepEqual(M.legacySubnets(r.checks().firewallRecord), ["192.168.1.0/24"])
+    assert.equal(r.removeLegacy().rc, 0)
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("firewall: a subnet with lines from before and after 1.2.3: the newer ones close as before, the older one waits", () => {
+  // Pocket Pair 1.2.3 recorded the SSH rule as its own; the Mosh rule is the user's.
+  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n192.168.1.0/24 ssh\n192.168.1.0/24 open\n" })
+  try {
+    assert.deepEqual(M.closeFixes(r.checks().firewallRecord).map(f => f.id), ["fw-ssh-close", "fw-open-close"])
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.equal(closed.calls, "ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp\n")
+    assert.deepEqual(r.rules(), [MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    assert.deepEqual(M.legacySubnets(r.checks().firewallRecord), ["192.168.1.0/24"])
+    assert.equal(r.keepLegacy().rc, 0)
+    assert.deepEqual(r.rules(), [MOSH_RULE])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+  // Keeping first forgets only the older line: what the newer lines hold as Pocket Pair's still closes.
+  const k = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n192.168.1.0/24 mosh\n" })
+  try {
+    assert.equal(k.keepLegacy().rc, 0)
+    assert.deepEqual(k.record(), ["192.168.1.0/24 mosh"])
+    const closed = k.close()
+    assert.equal(closed.calls, "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n")
+    assert.deepEqual(k.rules(), [SSH_RULE])
+    assert.deepEqual(k.record(), [])
+  } finally { k.done() }
+  // An older line next to a lone open mark: the mark is forgotten, no rule is removed.
+  const fixes = M.closeFixes(M.parseRecord("192.168.1.0/24,192.168.1.0/24 open"))
+  assert.deepEqual(fixes.map(f => f.id), ["fw-open-close"])
+  assert.equal(M.fixPreview(fixes[0]), "- Forget \"192.168.1.0/24 open\" in ~/.local/state/pocket-pair/lan-subnets (no root); no rule is removed")
+})
+
+test("firewall: two subnets, one recorded before 1.2.3 and one after: only the newer one is closed", () => {
+  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    assert.equal(r.open("10.0.0.0/24").rc, 0)
+    assert.deepEqual(r.record(), ["192.168.1.0/24", "10.0.0.0/24 ssh", "10.0.0.0/24 mosh", "10.0.0.0/24 open"])
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.equal(closed.calls, "ufw delete allow from 10.0.0.0/24 to any port 22 proto tcp\n"
+      + "ufw delete allow from 10.0.0.0/24 to any port 60000:61000 proto udp\n")
+    assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
+  } finally { r.done() }
+})
+
+test("firewall: a remove that fails halfway keeps the older record, and the choice finishes it when repeated", () => {
+  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    const failed = r.removeLegacy("192.168.1.0/24", { fail: "delete 60000:61000" })
+    assert.notEqual(failed.rc, 0)
+    assert.deepEqual(r.rules(), [MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    assert.equal(r.checks().firewallOpen, true)
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
+    assert.deepEqual(M.legacySubnets(r.checks().firewallRecord), ["192.168.1.0/24"])
+    // Unreadable rules: nothing is removed or forgotten.
+    const blind = r.removeLegacy("192.168.1.0/24", { sudoDeny: true })
+    assert.notEqual(blind.rc, 0)
+    assert.match(blind.out, /so SSH for 192\.168\.1\.0\/24 was not closed and stays recorded/)
+    assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    // Removing again skips the SSH rule that is already gone.
+    const again = r.removeLegacy()
+    assert.equal(again.rc, 0, again.out)
+    assert.equal(again.calls, "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n")
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("the choice for a record from before 1.2.3 says what is unknown, shows both rules, and names them to confirm", () => {
+  const c = M.legacyChoice("192.168.1.0/24")
+  assert.equal(c.notice, "An earlier version of Pocket Pair recorded 192.168.1.0/24 without noting whether it added"
+    + " these two firewall rules or found them already there:")
+  assert.deepEqual(c.rules, ["ufw allow from 192.168.1.0/24 to any port 22 proto tcp",
+    "ufw allow from 192.168.1.0/24 to any port 60000:61000 proto udp"])
+  assert.equal(c.remove, "Remove both rules…")
+  assert.equal(c.keep, "Keep both rules, forget the record")
+  assert.match(c.confirm, /^Remove both rules for 192\.168\.1\.0\/24 from the firewall/)
+  assert.equal(c.confirmYes, "Yes, remove both rules")
+  assert.notEqual(c.remove, c.confirmYes)
 })
 
 test("tailscale mode never asks for firewall changes", () => {
@@ -1498,3 +1685,4 @@ test("chips: every check has a short label; SSH sign-in keeps the words the READ
   assert.deepEqual([chip("tsssh", {}, "tailscale"), chip("tsssh", { ts_prefs: '{"RunSSH": true}' }, "tailscale")],
     ["Tailscale SSH off", "Tailscale SSH on"])
 })
+
