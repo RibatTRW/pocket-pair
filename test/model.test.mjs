@@ -337,11 +337,11 @@ test("every ufw command is scoped to a subnet; none opens to everyone or forward
   assert.doesNotMatch(everything, /ufw allow (22|60000)/)
 })
 
-test("close the firewall again: the open mark first, then each recorded rule, each forgotten after it", () => {
+test("close the firewall again: each recorded rule, each forgotten after it, the open mark after the first", () => {
   const fixes = M.closeFixes(M.parseRecord("192.168.1.0/24 ssh,192.168.1.0/24 mosh,192.168.1.0/24 open,192.168.50.0/24"))
-  assert.deepEqual(fixes.map(f => f.id), ["fw-open-close", "fw-ssh-close", "fw-mosh-close", "fw-ssh-close", "fw-mosh-close", "fw-note-close"])
-  assert.equal(fixes[0].cmd, 'sed -i "\\|^192\\.168\\.1\\.0/24 open\\$|d" ~/.local/state/pocket-pair/lan-subnets')
-  assert.ok(fixes[1].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 ssh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
+  assert.deepEqual(fixes.map(f => f.id), ["fw-ssh-close", "fw-open-close", "fw-mosh-close", "fw-ssh-close", "fw-mosh-close", "fw-note-close"])
+  assert.equal(fixes[1].cmd, 'sed -i "\\|^192\\.168\\.1\\.0/24 open\\$|d" ~/.local/state/pocket-pair/lan-subnets')
+  assert.ok(fixes[0].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 ssh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
   assert.ok(fixes[2].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 mosh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
   // A line from before 1.2.3 stands for both rules, and is forgotten once, after both.
   assert.doesNotMatch(fixes[3].cmd + fixes[4].cmd, /sed -i/)
@@ -663,6 +663,21 @@ test("firewall: a record from before 1.2.3 is closed as before, both rules, and 
     assert.deepEqual(r.rules(), [])
     assert.deepEqual(r.record(), [])
   } finally { r.done() }
+})
+
+test("firewall: a close stopped before any rule is removed keeps the open mark", () => {
+  for (const stop of [{ sudoDeny: true }, { fail: "delete 22" }, { hup: "delete 22" }]) {
+    const how = JSON.stringify(stop)
+    const r = firewallRig()
+    try {
+      assert.equal(r.open().rc, 0)
+      assert.notEqual(r.close(stop).rc, 0, how)
+      assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE], how)
+      assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open"], how)
+      assert.equal(r.checks().firewallOpen, true, how)
+      assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"], how)
+    } finally { r.done() }
+  }
 })
 
 test("firewall: when one delete fails, that rule stays on record and is offered again", () => {

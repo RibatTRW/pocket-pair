@@ -639,21 +639,17 @@ function closeRuleCmd(subnet, kind) {
 }
 
 // Closes every rule on record (entries from parseRecord); a lone "open" mark
-// is only forgotten. Each record line is
-// forgotten only once its rule is gone. The "open" mark goes first, so for a
-// record written by 1.2.3 or later a close that stops halfway never leaves the
-// panel saying the firewall is open. A line from before 1.2.3 stands for both
-// rules and goes last, after both: until both are closed it keeps reading as
-// open, with the close action still offered.
+// is only forgotten. Each record line is forgotten only once its rule is gone.
+// The "open" mark goes right after the subnet's first rule is verified gone, so
+// for a record written by 1.2.3 or later the panel reads open until a rule was
+// removed and not after. A line from before 1.2.3 stands for both rules and
+// goes last, after both: until both are closed it keeps reading as open, with
+// the close action still offered.
 function closeFixes(entries) {
   var list = []
   entries.forEach(function(entry) {
     var subnet = entry.subnet
-    if (entry.open) {
-      var forgetOpen = "Forget \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)"
-      list.push({ id: "fw-open-close", cmd: forgetLine(subnet + " open"), why: "mark " + subnet + " as no longer open (no root)",
-        show: ownsRules(entry) ? forgetOpen : forgetOpen + "; no rule is removed, none was Pocket Pair's" })
-    }
+    var first = list.length
     ;["ssh", "mosh"].forEach(function(kind) {
       if (!entry.legacy && !entry[kind]) return
       var rule = LAN_RULES[kind]
@@ -662,6 +658,12 @@ function closeFixes(entries) {
         show: "Close " + rule.name + " if it is there (read as root): " + lanRules(subnet)[kind + "Delete"]
           + (entry[kind] ? ", then forget it" : "") })
     })
+    if (entry.open) {
+      var forgetOpen = "Forget \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)"
+      list.splice(ownsRules(entry) ? first + 1 : first, 0, { id: "fw-open-close", cmd: forgetLine(subnet + " open"),
+        why: "mark " + subnet + " as no longer open (no root)",
+        show: ownsRules(entry) ? forgetOpen : forgetOpen + "; no rule is removed, none was Pocket Pair's" })
+    }
     if (entry.legacy) {
       list.push({ id: "fw-note-close", cmd: forgetLine(subnet), why: "forget " + subnet + " (no root)",
         show: "Forget " + subnet + " in " + LAN_SUBNETS + " (no root)" })
