@@ -382,10 +382,10 @@ function buildChecks(raw, latestText) {
     tailscale: parseTailscale(raw.ts_status, raw.ts_prefs, raw.ts_bin),
     lan: lan,
     ufw: parseUfw(raw.ufw),
-    // The recorded entries that hold a rule Pocket Pair added: what closing
-    // the firewall again removes.
-    firewallRecord: record.filter(ownsRules),
-    openSubnets: record.filter(ownsRules).map(function(e) { return e.subnet }),
+    // Everything on record, a lone "open" mark included: what closing the
+    // firewall again removes or forgets.
+    firewallRecord: record,
+    openSubnets: record.map(function(e) { return e.subnet }),
     // The rules are "open" once the firewall step finished for this subnet.
     firewallOpen: !!here && (here.open || here.legacy)
   }
@@ -557,6 +557,7 @@ function forgetLine(line) {
 // also finds a deny, reject or limit, with or without logging, because ufw
 // treats a rule that differs only in those as the same rule and replaces it.
 var ANY_ACTION = "[a-z_-]+"
+var PASSING_ACTION = "(allow|limit)(_log|_log-all)?"
 
 function ufwTuple(subnet, kind, action) {
   var rule = LAN_RULES[kind]
@@ -577,7 +578,8 @@ function ruleTests(subnet, kind, action) {
 
 // Opens one rule. A rule for this subnet, port and protocol that is already
 // there and not on record as Pocket Pair's (any action: ufw would replace it)
-// is left exactly as it is and never recorded. Otherwise the rule is recorded
+// is left exactly as it is and never recorded; unless it is an allow or limit,
+// it blocks the phone, so the chain stops. Otherwise the rule is recorded
 // first and then added, so it is never in the firewall without being on
 // record; if adding it fails, the record is taken back only when the rule is
 // provably not there. The rule must then show up in UFW_RULES. When the rules
@@ -587,6 +589,7 @@ function openRuleFix(subnet, kind) {
   var line = subnet + " " + kind
   var any = ruleTests(subnet, kind, ANY_ACTION)
   var ours = ruleTests(subnet, kind, "allow")
+  var passes = ruleTests(subnet, kind, PASSING_ACTION)
   var add = lanRules(subnet)[kind]
   return {
     id: "fw-" + kind,
@@ -596,9 +599,11 @@ function openRuleFix(subnet, kind) {
       + " If it went in anyway, it stays recorded and closing the firewall again removes it.\"; false; }; }"
       + " && { " + ours.has + " || { echo \"The " + rule.name + " rule is not in " + UFW_RULES + " after adding it, so Pocket Pair stopped."
       + " It stays recorded, so closing the firewall again can remove it.\"; false; }; };"
-      + " elif " + any.has + "; then grep -qxF '" + line + "' " + LAN_SUBNETS + " 2>/dev/null"
+      + " elif " + any.has + "; then if " + passes.has + "; then grep -qxF '" + line + "' " + LAN_SUBNETS + " 2>/dev/null"
       + " || echo \"A firewall rule of your own for " + rule.name + " from " + subnet + " is already there. Pocket Pair leaves it as it is,"
       + " does not record it, and closing the firewall again will not remove it.\";"
+      + " else echo \"Your own firewall rule for " + rule.name + " from " + subnet + " blocks it, so Pocket Pair stopped and did not mark the firewall open."
+      + " Pocket Pair does not change rules it did not add. Remove or change that rule yourself, or use Tailscale mode.\"; false; fi;"
       + " else echo \"Could not read the firewall rules in " + UFW_RULES + ", so " + rule.name + " was not opened for " + subnet + ".\"; false; fi; }",
     why: rule.name + " from your home network only",
     show: rule.name + ": unless a rule for it is already there (read as root), record it, then " + add
@@ -633,7 +638,8 @@ function closeRuleCmd(subnet, kind) {
     + " was not closed and stays recorded.\"; false; fi; }"
 }
 
-// Closes every rule on record (entries from parseRecord). Each record line is
+// Closes every rule on record (entries from parseRecord); a lone "open" mark
+// is only forgotten. Each record line is
 // forgotten only once its rule is gone. The "open" mark goes first, so a close
 // that stops halfway never leaves the panel saying the firewall is open. A
 // line from before 1.2.3 stands for both rules and goes last, after both.
@@ -642,8 +648,10 @@ function closeFixes(entries) {
   entries.forEach(function(entry) {
     var subnet = entry.subnet
     if (entry.open) {
+      var forgetOpen = "\"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)"
       list.push({ id: "fw-open-close", cmd: forgetLine(subnet + " open"), why: "mark " + subnet + " as no longer open (no root)",
-        show: "Forget \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)" })
+        show: ownsRules(entry) ? "Forget " + forgetOpen
+          : "No firewall rule is removed for " + subnet + " because none was Pocket Pair's; only forget " + forgetOpen })
     }
     ;["ssh", "mosh"].forEach(function(kind) {
       if (!entry.legacy && !entry[kind]) return

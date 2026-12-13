@@ -403,11 +403,6 @@ test("the record: lines that are not a canonical private subnet, or an unknown w
   assert.deepEqual(M.parseRecord(""), [])
   assert.deepEqual(M.parseRecord("192.168.1.0/24 mosh,192.168.1.0/24 open"),
     [{ subnet: "192.168.1.0/24", ssh: false, mosh: true, open: true, legacy: false }])
-  // Only the "open" mark (both rules were the user's own): open, but nothing to close.
-  const mine = build({ lan_subnets: "192.168.1.0/24 open" })
-  assert.equal(mine.firewallOpen, true)
-  assert.deepEqual(mine.openSubnets, [])
-  assert.deepEqual(mine.firewallRecord, [])
 })
 
 test("firewall command text for a firewall step is shown before it runs", () => {
@@ -561,8 +556,8 @@ test("firewall: the terminal closed midway leaves every rule Pocket Pair may hav
 })
 
 test("firewall: a rule of the user's own for the same subnet and port is never recorded, changed, or removed", () => {
-  for (const mine of [SSH_RULE, SSH_RULE + " comment=6d696e65", "limit tcp 22 0.0.0.0/0 any 192.168.1.0/24 in", "deny tcp 22 0.0.0.0/0 any 192.168.1.0/24 in",
-    "allow_log tcp 22 0.0.0.0/0 any 192.168.1.0/24 in"]) {
+  for (const mine of [SSH_RULE, SSH_RULE + " comment=6d696e65", "limit tcp 22 0.0.0.0/0 any 192.168.1.0/24 in",
+    "allow_log tcp 22 0.0.0.0/0 any 192.168.1.0/24 in", "limit_log-all tcp 22 0.0.0.0/0 any 192.168.1.0/24 in"]) {
     const r = firewallRig({ rules: [mine] })
     try {
       const res = r.open()
@@ -584,6 +579,56 @@ test("firewall: a rule of the user's own for the same subnet and port is never r
   try {
     assert.equal(r.open().rc, 0)
     assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open"])
+  } finally { r.done() }
+})
+
+test("firewall: a user's rule that blocks SSH stops the step, with nothing added, recorded or marked", () => {
+  for (const action of ["deny", "reject", "deny_log", "reject_log-all", "drop"]) {
+    const mine = action + " tcp 22 0.0.0.0/0 any 192.168.1.0/24 in"
+    const r = firewallRig({ rules: [mine] })
+    try {
+      const res = r.open()
+      assert.notEqual(res.rc, 0, action)
+      assert.match(res.out, /Your own firewall rule for SSH from 192\.168\.1\.0\/24 blocks it/, action)
+      assert.equal(res.calls, "", action)
+      assert.deepEqual(r.rules(), [mine], action)
+      assert.deepEqual(r.record(), [], action)
+      assert.equal(r.checks().firewallOpen, false, action)
+    } finally { r.done() }
+  }
+})
+
+test("firewall: a user's reject rule on Mosh leaves the added SSH rule recorded and closable, not marked open", () => {
+  const mine = "reject udp 60000:61000 0.0.0.0/0 any 192.168.1.0/24 in"
+  const r = firewallRig({ rules: [mine] })
+  try {
+    const res = r.open()
+    assert.notEqual(res.rc, 0)
+    assert.match(res.out, /Your own firewall rule for Mosh from 192\.168\.1\.0\/24 blocks it/)
+    assert.deepEqual(r.rules(), [mine, SSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh"])
+    assert.equal(r.checks().firewallOpen, false)
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
+    assert.equal(r.close().rc, 0)
+    assert.deepEqual(r.rules(), [mine])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("firewall: with both rules the user's own, closing only forgets the open mark and the step is offered again", () => {
+  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE] })
+  try {
+    assert.equal(r.open().rc, 0)
+    assert.deepEqual(r.record(), ["192.168.1.0/24 open"])
+    assert.equal(r.checks().firewallOpen, true)
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
+    const closed = r.close({ sudoDeny: true })
+    assert.equal(closed.rc, 0, closed.out)
+    assert.match(closed.out, /No firewall rule is removed for 192\.168\.1\.0\/24 because none was Pocket Pair's/)
+    assert.equal(closed.calls, "")
+    assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE])
+    assert.deepEqual(r.record(), [])
+    assert.equal(M.nextStep(r.checks(), [], "lan").label, "Open firewall for your home network")
   } finally { r.done() }
 })
 
