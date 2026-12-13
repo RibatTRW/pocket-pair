@@ -801,16 +801,32 @@ function stepDetails(step, checks, mode) {
   }
 }
 
-// `moshi-hook host list`: id, user@host:port, SHA256 fingerprint, status,
-// separated by runs of spaces. `host revoke` keeps the pairing in the list as
-// "revoked", so only the rest are paired phones.
+function localMinute(date) {
+  function two(n) { return (n < 10 ? "0" : "") + n }
+  return date.getFullYear() + "-" + two(date.getMonth() + 1) + "-" + two(date.getDate())
+    + " " + two(date.getHours()) + ":" + two(date.getMinutes())
+}
+
+// `moshi-hook host list`, columns separated by runs of spaces. Up to 0.4.28:
+// id, user@host:port, SHA256 fingerprint, status; `host revoke` keeps the
+// pairing in the list as "revoked", so only the rest are paired phones.
+// 0.4.82 lists authorized_keys instead: id, SHA256 fingerprint, "paired" and
+// the time, with no user@host:port; a revoked key leaves the list.
+// `label` is what the panel shows for the row.
 function parseHostList(text) {
   var hosts = []
   String(text || "").split(/\r?\n/).forEach(function(line) {
     var cols = line.trim().split(/\s+/)
     if (cols.length < 3 || !isHostId(cols[0])) return
+    if (/^SHA256:/.test(cols[1])) {
+      var at = new Date(cols[3] || "")
+      var suffix = "\u2026" + cols[1].slice(-6)
+      hosts.push({ id: cols[0], fingerprint: cols[1], status: cols[2],
+        label: isNaN(at.getTime()) ? suffix : "Paired " + localMinute(at) + " \u00b7 " + suffix })
+      return
+    }
     if (String(cols[3] || "").toLowerCase() === "revoked") return
-    hosts.push({ id: cols[0], target: cols[1], fingerprint: cols[2], status: cols[3] || "" })
+    hosts.push({ id: cols[0], fingerprint: cols[2], status: cols[3] || "", label: cols[1] })
   })
   return hosts
 }

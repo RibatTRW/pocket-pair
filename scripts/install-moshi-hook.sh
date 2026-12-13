@@ -12,12 +12,12 @@
 set -euo pipefail
 
 # Pinned release. To bump: set VERSION, then copy the two Linux hashes from
-# https://cdn.getmoshi.app/hook/<VERSION>/checksums.txt (v0.4.20 shown).
-VERSION=v0.4.20
+# https://cdn.getmoshi.app/hook/<VERSION>/checksums.txt (v0.4.82 shown).
+VERSION=v0.4.82
 # shellcheck disable=SC2034  # read indirectly via ${!pinned_var}
-SHA256_x86_64=2500dad1e771562648db984229269490064aab092ca2987cde0b42d611d3efef
+SHA256_x86_64=e2992df3706fc803373f07baec5bc7284b8704c118a51eb4841204ee565e8048
 # shellcheck disable=SC2034
-SHA256_arm64=a878e335b1b7eee411cb2cbbc51b33dc9a6303f8088c2267e8831c102f31ebdc
+SHA256_arm64=57592933637a2e96e7d8c6032080c1617c596e1fb40921389c1374a3c391925e
 
 cdn="${POCKET_PAIR_CDN:-https://cdn.getmoshi.app}"
 dir="${POCKET_PAIR_INSTALL_DIR:-$HOME/.local/bin}"

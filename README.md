@@ -14,7 +14,7 @@ Moshi's own installer and `moshi-hook host setup` stop on Omarchy: its install h
 
 ## Screenshots
 
-Every picture and clip below was captured from a throwaway Omarchy shell on a headless output, with a stand-in `moshi-hook`, no network, and made-up values (the phone names, `100.64.0.7` and `omarchy-demo` are fake). The QR in every frame encodes the placeholder text `pocketpair-demo://fake-link-not-a-real-pairing-code`, not a pairing link. No Moshi logo or colours are used; the panel takes its colours from the Omarchy theme.
+Every picture and clip below was captured from a throwaway Omarchy shell on a headless output, with a stand-in `moshi-hook`, no network, and made-up values (the phone names, `100.64.0.7` and `omarchy-demo` are fake). The QR in every frame encodes the placeholder text `pocketpair-demo://fake-link-not-a-real-pairing-code`, not a pairing link. No Moshi logo or colours are used; the panel takes its colours from the Omarchy theme. The pictures were taken with moshi-hook `v0.4.20`; with the pinned release, paired phones are labelled differently (see [Revoke](#revoke)).
 
 ![A short clip: open the panel, press Show QR, the QR appears with its countdown](media/pair-flow.gif)
 
@@ -140,7 +140,7 @@ That removes the plugin only. It does not uninstall `moshi-hook`, `mosh`, or und
 
 Runs [`scripts/install-moshi-hook.sh`](scripts/install-moshi-hook.sh). It does what Moshi's installer does, without piping a download into a shell:
 
-- installs a pinned release (currently `v0.4.20`) rather than whatever is latest
+- installs a pinned release (currently `v0.4.82`) rather than whatever is latest
 - downloads `moshi-hook_Linux_<arch>.tar.gz` and `checksums.txt` for that version from `cdn.getmoshi.app`
 - **refuses to install unless the SHA-256 matches** both the hash embedded in the script and `checksums.txt` (Moshi's own script skips the check if the file is missing; this one does not)
 - installs to `~/.local/bin/moshi-hook` (plus a `moshi` alias) and runs `moshi-hook service install` to start the background service
@@ -170,7 +170,7 @@ The panel runs `moshi-hook host setup --json --host <your Tailscale or home-netw
 
 ### Revoke
 
-Press the trash can next to a phone, then the tick to confirm. This removes the phone's key from `~/.ssh/authorized_keys` with `moshi-hook host revoke`. `moshi-hook host list` keeps a revoked pairing with the status `revoked`; Pocket Pair does not show those rows, so the phone leaves the list. A revoked pairing does not count as paired: with none left, the bar glyph stops using the theme accent and the panel offers pairing again.
+Press the trash can next to a phone, then the tick to confirm. This removes the phone's key from `~/.ssh/authorized_keys` with `moshi-hook host revoke`. Up to moshi-hook 0.4.28, `moshi-hook host list` keeps a revoked pairing with the status `revoked`; Pocket Pair does not show those rows, so the phone leaves the list. From the pinned 0.4.82, `host list` reads `authorized_keys`, so a revoked key is simply gone; it also no longer prints `user@host:port`, so each phone is shown by the local date and time it was paired and the last six characters of its key fingerprint, as in `Paired 2026-12-13 07:00 · …AbC123` (only the fingerprint characters if the time cannot be read). Match them against the fingerprint `moshi-hook host list` prints. The label stays visible while you confirm the revoke. A revoked pairing does not count as paired: with none left, the bar glyph stops using the theme accent and the panel offers pairing again.
 
 ## Settings
 
