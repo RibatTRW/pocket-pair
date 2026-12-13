@@ -11,7 +11,7 @@ import "Model.js" as Model
 // that would otherwise keep a link alive.
 //
 // Root never runs from here. The fixes that need it (including the home-network
-// key-only SSH drop-in, the firewall rules and closing them again) are handed to Omarchy's floating terminal, which shows the commands and asks for the
+// key-only SSH drop-in, the firewall rules and closing them again) are handed to Omarchy's floating terminal, which shows the steps and asks for the
 // password itself; this file only notices, by polling, when they worked.
 //
 // The pairing link is an access token. It is read from one line of stdout,
@@ -214,13 +214,13 @@ QtObject {
   }
 
   // Closes the home-network firewall rules again, in the same kind of visible
-  // terminal. Only the rules this plugin recorded opening, whichever network
-  // or mode the panel is in now.
+  // terminal. Only the rules this plugin recorded adding, whichever network
+  // or mode the panel is in now; a rule that was there before is never on record.
   function closeFirewall() {
     if (!canCloseFirewall) return
     fixLaunched = true
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
-      Model.fixScript(Model.closeFixes(checks.openSubnets), "Pocket Pair will close the firewall again:")])
+      Model.fixScript(Model.closeFixes(checks.firewallRecord), "Pocket Pair will close the firewall again:")])
   }
 
   // ---------------------------------------------------------------- pairing

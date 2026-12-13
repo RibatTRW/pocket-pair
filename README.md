@@ -67,15 +67,18 @@ Below it, a small **Use my home network instead** link switches to the home-netw
 
 ### Home network mode
 
-For people without Tailscale. The panel runs the same checks (`mosh`, the SSH server) except Tailscale SSH, detects this machine's address and subnet from the default route's interface (`ip -j route`, `ip -j -4 addr`), checks that SSH accepts keys only (next section), and, if ufw is active, adds one step: **Open firewall for your home network**. It opens one terminal that prints the commands first, with your detected subnet (192.168.1.0/24 here is only an example):
+For people without Tailscale. The panel runs the same checks (`mosh`, the SSH server) except Tailscale SSH, detects this machine's address and subnet from the default route's interface (`ip -j route`, `ip -j -4 addr`), checks that SSH accepts keys only (next section), and, if ufw is active, adds one step: **Open firewall for your home network**. It opens one terminal that prints a short line per step first, with your detected subnet (192.168.1.0/24 here is only an example), then, after the root check under [SSH must be keys only first](#ssh-must-be-keys-only-first), does this for each of the two rules, stopping at the first failure:
 
 ```sh
-sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp
-sudo ufw allow from 192.168.1.0/24 to any port 60000:61000 proto udp
-mkdir -p ~/.local/state/pocket-pair && { grep -qxF 192.168.1.0/24 ~/.local/state/pocket-pair/lan-subnets 2>/dev/null || echo 192.168.1.0/24 >> ~/.local/state/pocket-pair/lan-subnets; }
+sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp           # SSH
+sudo ufw allow from 192.168.1.0/24 to any port 60000:61000 proto udp  # Mosh
 ```
 
-The last line adds the subnet to a list (one per line, no root) in `~/.local/state/pocket-pair/lan-subnets`, so the panel can tell the rules are in place; reading `ufw status` itself needs root. Every subnet you open is appended, so joining another Wi-Fi and opening it too never loses track of the first. Then it pairs with `moshi-hook host setup --json --host <your home-network address>`.
+1. **Look first, as root.** It reads `/etc/ufw/user.rules` (ufw's own list of added rules) with `sudo grep`. If a rule for the same subnet, port and protocol is already there and not on record as Pocket Pair's, whatever its action (`allow`, `limit`, `deny`, with or without logging or a comment), it is yours: Pocket Pair leaves it exactly as it is, does not add its own (ufw would replace yours with it), does not record it, and never removes it. If yours is an `allow` or `limit`, the step goes on. Otherwise (`deny`, `reject`, or anything else) it blocks the phone: the step stops there and the firewall is not marked open. Remove or change that rule yourself and run the step again, or use Tailscale mode. If the file cannot be read (or `sudo` is refused), nothing is added and the step stops; an unreadable file is never taken to mean "no rule".
+2. **Record, then add.** Otherwise it first appends `192.168.1.0/24 ssh` (or `mosh`) to `~/.local/state/pocket-pair/lan-subnets` (no root), then runs the `ufw allow` above, then checks the rule is now in `/etc/ufw/user.rules`. Because the record comes first, a rule Pocket Pair added is never in the firewall without being on record, even if the terminal is closed or interrupted midway, and **close the firewall again** can always remove it. If the record cannot be written, the rule is not added. If `ufw allow` fails, the record line is taken back only when the rule is provably not there.
+3. **Mark it open.** When both rules are in place, Pocket Pair's or your own that let traffic through, it appends `192.168.1.0/24 open`, so the panel can tell the step finished without reading the firewall (that needs root). If the step stopped before this, the panel offers it again; running it again keeps what is on record and adds only what is missing.
+
+Every subnet you open is recorded on its own lines, so joining another Wi-Fi and opening it too never loses track of the first. Then it pairs with `moshi-hook host setup --json --host <your home-network address>`.
 
 - **Same Wi-Fi only.** The phone must be on this network. There is no port forwarding and no UPnP: Pocket Pair never sets either up and advises against it.
 - **Scoped, never "anywhere".** Every rule says `from <your subnet>`. Pocket Pair writes no rule without it, and never edits `sshd_config` itself (its one SSH change is the drop-in file described below).
@@ -104,15 +107,16 @@ sudo sshd -t || { sudo rm -f /etc/ssh/sshd_config.d/10-pocket-pair-keyonly.conf;
 - **Who can sign in.** With keys only on, SSH accepts the key your phone pairs with **and every key already in `~/.ssh/authorized_keys`**. Pocket Pair adds only the phone's key and revokes only that key; it never adds, edits or removes the others. The panel shows how many keys are already there (a count, never the keys). That file is the usual place sshd looks; keys supplied some other way (`AuthorizedKeysFile` elsewhere, `AuthorizedKeysCommand`) are not counted.
 - **No keys found.** That is safe: with keys only on and an empty or missing `authorized_keys` (and no keys supplied another way), nobody can sign in over SSH until pairing adds the phone's key. The steps are ordered so there is never a moment where SSH is reachable from your network with passwords on because of Pocket Pair. The one consequence worth knowing: if you or someone else signs in to this machine over SSH with a password today, that stops working. The panel's Details page and the terminal both say so (and how many keys already exist) before the password prompt, and a refusal at the prompt changes nothing.
 
-**To close the firewall again**, press **close the firewall again** in the panel. It shows whenever any subnet is recorded, in either mode and on any network, and closes exactly the recorded subnets. Switching from home network to Tailscale while rules are open asks whether to close them first. A terminal prints and runs, for each recorded subnet:
+**To close the firewall again**, press **close the firewall again** in the panel. It shows whenever anything is on record, in either mode and on any network, and closes exactly the rules Pocket Pair added; rules that were yours before are never on record and never touched. If both rules were already yours, only the `open` mark is on record: closing forgets it without root, says that no firewall rule is removed because none was Pocket Pair's, and the panel then offers the firewall step again. The panel does not watch the firewall, so this is also how to reset it after you remove or change your own rules. Switching from home network to Tailscale while rules are open asks whether to close them first. A terminal prints a short line per step, then, for each recorded subnet and each of its recorded rules, reads `/etc/ufw/user.rules` as root, runs
 
 ```sh
-sudo ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp
-sudo ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp
-sed -i "\|^192\.168\.1\.0/24\$|d" ~/.local/state/pocket-pair/lan-subnets
+sudo ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp           # if "192.168.1.0/24 ssh" is recorded
+sudo ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp  # if "192.168.1.0/24 mosh" is recorded
 ```
 
-A subnet is removed from the list only after both of its deletes succeeded, and the deletes are safe to repeat. You can also run those lines yourself with your own subnet. Removing the plugin does not close them.
+if the rule is there, and forgets its record line only once `/etc/ufw/user.rules` shows it is gone. A rule already gone (setup stopped before adding it, or you removed it yourself) is simply forgotten. The subnet's `open` mark is forgotten right after its first recorded rule is verified gone: a close cancelled at the password prompt, or stopped before that, leaves the panel reading open, and one stopped later reads not open, with the remaining rule still on record. If a delete fails or the rules cannot be read, that rule stays on record and the panel keeps offering to close it. Every step is safe to repeat.
+
+**Records written before 1.2.3** list a bare subnet per line (`192.168.1.0/24`), written after both of its rules were added. They are read as before: both rules are Pocket Pair's, and closing deletes both, as above, then removes the line with `sed -i "\|^192\.168\.1\.0/24\$|d" ~/.local/state/pocket-pair/lan-subnets` once both are gone. Until then such a record still reads as open, so after a close that stops halfway the panel can still say the firewall is open; **close the firewall again** stays offered, and running it again finishes the job. Nothing is migrated or rewritten. You can also run those lines yourself with your own subnet. Removing the plugin does not close them.
 
 ## Requirements
 
@@ -151,7 +155,7 @@ It skips Moshi's interactive first-run settings; run `moshi-hook set --first-run
 
 ### The commands that need root
 
-The panel never runs `sudo` itself. When one of these is needed it opens Omarchy's floating terminal, prints each step (the command itself when it is short, a one-line description for the long SSH root checks below), and the password prompt is sudo's own. The Tailscale and home-network firewall commands are listed above; these are the common ones.
+The panel never runs `sudo` itself. When one of these is needed it opens Omarchy's floating terminal, prints each step (the command itself when it is short, a one-line description for the long SSH root checks below and the home-network firewall steps), and the password prompt is sudo's own. The Tailscale and home-network firewall commands are listed above; these are the common ones.
 
 | Command | Why |
 | --- | --- |
@@ -160,7 +164,7 @@ The panel never runs `sudo` itself. When one of these is needed it opens Omarchy
 | Home network mode only: the key-only drop-in and `sshd -t` / `sshd -T` / reload commands under [SSH must be keys only first](#ssh-must-be-keys-only-first) | SSH on your network must accept keys only before the firewall is opened or the QR is shown. |
 | `sudo tailscale set --ssh=false` | Tailscale mode only. While Tailscale SSH is on, Tailscale answers port 22 on your tailnet itself, so the key Moshi adds to `~/.ssh/authorized_keys` would never be used. |
 
-Pocket Pair never edits `sshd_config` or sudoers. In home-network mode only, it adds the one `sshd_config.d` drop-in described under [SSH must be keys only first](#ssh-must-be-keys-only-first), and nothing else about the SSH server's configuration. In Tailscale mode it does not change the firewall: Omarchy's firewall (ufw) denies incoming connections by default and that is left alone, and this plugin does not verify that Tailscale traffic gets through ahead of it. In home-network mode the only firewall change is the two scoped rules above, and only after SSH is verified keys only. If your phone still cannot connect after pairing, check your firewall rules for port 22.
+Pocket Pair never edits `sshd_config` or sudoers. In home-network mode only, it adds the one `sshd_config.d` drop-in described under [SSH must be keys only first](#ssh-must-be-keys-only-first), and nothing else about the SSH server's configuration. In Tailscale mode it does not change the firewall: Omarchy's firewall (ufw) denies incoming connections by default and that is left alone, and this plugin does not verify that Tailscale traffic gets through ahead of it. In home-network mode the only firewall change is the two scoped rules above, only after SSH is verified keys only, and never over a rule of your own for the same subnet and port. If your phone still cannot connect after pairing, check your firewall rules for port 22.
 
 ### Pairing and the QR
 
