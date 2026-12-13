@@ -654,6 +654,7 @@ test("firewall: a record from before 1.2.3 is closed as before, both rules, and 
     assert.notEqual(failed.rc, 0)
     assert.deepEqual(r.rules(), [MOSH_RULE])
     assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    assert.equal(r.checks().firewallOpen, true)
     assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
     // Closing again skips the SSH rule that is already gone.
     const closed = r.close()

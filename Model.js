@@ -640,9 +640,11 @@ function closeRuleCmd(subnet, kind) {
 
 // Closes every rule on record (entries from parseRecord); a lone "open" mark
 // is only forgotten. Each record line is
-// forgotten only once its rule is gone. The "open" mark goes first, so a close
-// that stops halfway never leaves the panel saying the firewall is open. A
-// line from before 1.2.3 stands for both rules and goes last, after both.
+// forgotten only once its rule is gone. The "open" mark goes first, so for a
+// record written by 1.2.3 or later a close that stops halfway never leaves the
+// panel saying the firewall is open. A line from before 1.2.3 stands for both
+// rules and goes last, after both: until both are closed it keeps reading as
+// open, with the close action still offered.
 function closeFixes(entries) {
   var list = []
   entries.forEach(function(entry) {

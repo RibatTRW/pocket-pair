@@ -116,7 +116,7 @@ sudo ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp  # i
 
 if the rule is there, and forgets its record line only once `/etc/ufw/user.rules` shows it is gone. A rule already gone (setup stopped before adding it, or you removed it yourself) is simply forgotten. If a delete fails or the rules cannot be read, that rule stays on record and the panel keeps offering to close it. Every step is safe to repeat.
 
-**Records written before 1.2.3** list a bare subnet per line (`192.168.1.0/24`), written after both of its rules were added. They are read as before: both rules are Pocket Pair's, and closing deletes both, as above, then removes the line with `sed -i "\|^192\.168\.1\.0/24\$|d" ~/.local/state/pocket-pair/lan-subnets` once both are gone. Nothing is migrated or rewritten. You can also run those lines yourself with your own subnet. Removing the plugin does not close them.
+**Records written before 1.2.3** list a bare subnet per line (`192.168.1.0/24`), written after both of its rules were added. They are read as before: both rules are Pocket Pair's, and closing deletes both, as above, then removes the line with `sed -i "\|^192\.168\.1\.0/24\$|d" ~/.local/state/pocket-pair/lan-subnets` once both are gone. Until then such a record still reads as open, so after a close that stops halfway the panel can still say the firewall is open; **close the firewall again** stays offered, and running it again finishes the job. Nothing is migrated or rewritten. You can also run those lines yourself with your own subnet. Removing the plugin does not close them.
 
 ## Requirements
 
