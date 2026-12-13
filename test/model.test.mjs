@@ -119,18 +119,27 @@ test("revoked pairings are not paired phones", () => {
 // moshi-hook 0.4.82 lists the keys in authorized_keys instead: id, SHA256
 // fingerprint, "paired" and when. There is no user@host:port, and a revoked key
 // is gone rather than marked, so each row is a paired phone.
-test("host list from moshi-hook 0.4.82 keeps the id and labels the row by its pairing date", () => {
-  const text = "host_0f1e:Kq7R  SHA256:FAKEKq7R  paired 2026-11-29T00:59:42Z\n"
-    + "host_0f1e:Wx5Y  SHA256:FAKEWx5Y  paired 2026-12-01T08:00:00Z\n"
+test("host list from moshi-hook 0.4.82 labels each row by local pairing time and fingerprint", t => {
+  const zone = process.env.TZ
+  t.after(() => { if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone })
+  process.env.TZ = "Asia/Singapore"
+  const row = (id, rest) => `host_0f1e:${id}  SHA256:FAKEFAKE${id}  ${rest}`
+  const text = [
+    row("Kq7R", "paired 2026-12-01T01:00:00Z"),
+    row("Wx5Y", "paired 2026-12-01T01:00:00Z")
+  ].join("\n")
   assert.deepEqual(M.parseHostList(text), [
-    { id: "host_0f1e:Kq7R", target: "", fingerprint: "SHA256:FAKEKq7R", status: "paired",
-      label: "Paired 2026-11-29" },
-    { id: "host_0f1e:Wx5Y", target: "", fingerprint: "SHA256:FAKEWx5Y", status: "paired",
-      label: "Paired 2026-12-01" }
+    { id: "host_0f1e:Kq7R", fingerprint: "SHA256:FAKEFAKEKq7R", status: "paired",
+      label: "Paired 2026-12-01 09:00 · …KEKq7R" },
+    { id: "host_0f1e:Wx5Y", fingerprint: "SHA256:FAKEFAKEWx5Y", status: "paired",
+      label: "Paired 2026-12-01 09:00 · …KEWx5Y" }
   ])
+  // 16:05 UTC is already the next day in UTC+8.
+  assert.equal(M.parseHostList(row("Kq7R", "paired 2026-12-12T16:05:00Z"))[0].label,
+    "Paired 2026-12-13 00:05 · …KEKq7R")
+  assert.equal(M.parseHostList(row("Kq7R", "paired yesterday"))[0].label, "…KEKq7R")
+  assert.equal(M.parseHostList(row("Kq7R", "paired"))[0].label, "…KEKq7R")
   assert.deepEqual(M.parseHostList("No host pairings.\n"), [])
-  // Without a readable date the fingerprint still names the row.
-  assert.equal(M.parseHostList("host_0f1e:Kq7R  SHA256:FAKEKq7R  paired")[0].label, "SHA256:FAKEKq7R")
   // The older list keeps user@host:port as the row's label.
   assert.equal(M.parseHostList("host_0f1e:Ab3d  demo@box:22  SHA256:FAKE  active")[0].label, "demo@box:22")
 })

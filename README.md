@@ -170,7 +170,7 @@ The panel runs `moshi-hook host setup --json --host <your Tailscale or home-netw
 
 ### Revoke
 
-Press the trash can next to a phone, then the tick to confirm. This removes the phone's key from `~/.ssh/authorized_keys` with `moshi-hook host revoke`. Up to moshi-hook 0.4.28, `moshi-hook host list` keeps a revoked pairing with the status `revoked`; Pocket Pair does not show those rows, so the phone leaves the list. From the pinned 0.4.82, `host list` reads `authorized_keys`, so a revoked key is simply gone; it also no longer prints `user@host:port`, so each phone is shown by the day it was paired. A revoked pairing does not count as paired: with none left, the bar glyph stops using the theme accent and the panel offers pairing again.
+Press the trash can next to a phone, then the tick to confirm. This removes the phone's key from `~/.ssh/authorized_keys` with `moshi-hook host revoke`. Up to moshi-hook 0.4.28, `moshi-hook host list` keeps a revoked pairing with the status `revoked`; Pocket Pair does not show those rows, so the phone leaves the list. From the pinned 0.4.82, `host list` reads `authorized_keys`, so a revoked key is simply gone; it also no longer prints `user@host:port`, so each phone is shown by the local date and time it was paired and the last six characters of its key fingerprint, as in `Paired 2026-12-13 07:00 · …AbC123` (only the fingerprint characters if the time cannot be read). Match them against the fingerprint `moshi-hook host list` prints. The label stays visible while you confirm the revoke. A revoked pairing does not count as paired: with none left, the bar glyph stops using the theme accent and the panel offers pairing again.
 
 ## Settings
 
