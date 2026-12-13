@@ -61,7 +61,7 @@ Panel {
   // A subnet recorded before 1.2.3 is asked about only after a close: keep or
   // remove its two rules. Removing needs a second, explicit confirmation.
   property bool legacyChoice: false
-  property string confirmLegacyRemove: ""
+  property var confirmLegacyRemove: []
 
   onOpenedChanged: {
     if (!engine) return
@@ -74,7 +74,7 @@ Panel {
       confirmRevokeId = ""
       detailsOpen = false
       legacyChoice = false
-      confirmLegacyRemove = ""
+      confirmLegacyRemove = []
     }
   }
 
@@ -772,15 +772,15 @@ Panel {
               id: legacyRow
               required property string modelData
               readonly property var choice: Model.legacyChoice(modelData)
-              readonly property bool confirming: root.confirmLegacyRemove === modelData
+              readonly property bool confirming: root.confirmLegacyRemove.indexOf(modelData) >= 0
               width: parent ? parent.width : 0
               spacing: 4
 
               Text {
                 width: parent.width
                 wrapMode: Text.Wrap
-                text: legacyRow.confirming ? legacyRow.choice.confirm : legacyRow.choice.notice
-                color: legacyRow.confirming ? Color.urgent : root.dimColor
+                text: legacyRow.choice.notice
+                color: root.dimColor
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 textFormat: Text.PlainText
@@ -801,10 +801,19 @@ Panel {
                 }
               }
 
+              Text {
+                visible: legacyRow.confirming
+                width: parent.width
+                wrapMode: Text.Wrap
+                text: legacyRow.choice.confirm
+                color: Color.urgent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                textFormat: Text.PlainText
+              }
+
               Repeater {
                 model: legacyRow.confirming
-                  // Cancel comes first, where "Remove both rules…" was, so a
-                  // double click never confirms.
                   ? [{ label: legacyRow.choice.cancel, act: "cancel" }, { label: legacyRow.choice.confirmYes, act: "remove" }]
                   : [{ label: legacyRow.choice.remove, act: "ask" }, { label: legacyRow.choice.keep, act: "keep" }]
 
@@ -829,7 +838,8 @@ Panel {
                       var subnet = legacyRow.modelData
                       var act = modelData.act
                       var engine = root.engine
-                      root.confirmLegacyRemove = act === "ask" ? subnet : ""
+                      var others = root.confirmLegacyRemove.filter(function(other) { return other !== subnet })
+                      root.confirmLegacyRemove = act === "ask" ? others.concat(subnet) : others
                       if (act === "remove") engine.removeLegacyRules(subnet)
                       else if (act === "keep") engine.keepLegacyRules(subnet)
                     }
