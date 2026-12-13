@@ -64,6 +64,10 @@ QtObject {
   readonly property var step: Model.nextStep(checks, hosts, network)
   readonly property var checklist: Model.checklist(checks, network)
   readonly property bool canCloseFirewall: checks.openSubnets.length > 0
+  // What the ordinary close runs: only rules on record as Pocket Pair's.
+  readonly property var firewallCloseFixes: Model.closeFixes(checks.firewallRecord)
+  // Subnets recorded before 1.2.3, closed or forgotten only by the user's choice.
+  readonly property var legacySubnets: Model.legacySubnets(checks.firewallRecord)
   readonly property bool paired: hosts.length > 0
   readonly property bool busy: installProc.running || updateProc.running || pairState === "starting" || pairState === "waiting"
 
@@ -216,11 +220,28 @@ QtObject {
   // Closes the home-network firewall rules again, in the same kind of visible
   // terminal. Only the rules this plugin recorded adding, whichever network
   // or mode the panel is in now; a rule that was there before is never on record.
+  // A line from before 1.2.3 is not touched here: see removeLegacyRules and
+  // keepLegacyRules.
   function closeFirewall() {
-    if (!canCloseFirewall) return
+    if (firewallCloseFixes.length === 0) return
     fixLaunched = true
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
-      Model.fixScript(Model.closeFixes(checks.firewallRecord), "Pocket Pair will close the firewall again:")])
+      Model.fixScript(firewallCloseFixes, "Pocket Pair will close the firewall again:")])
+  }
+
+  // The user confirmed removing both rules of a subnet recorded before 1.2.3.
+  function removeLegacyRules(subnet) {
+    if (legacySubnets.indexOf(subnet) < 0) return
+    fixLaunched = true
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
+      Model.fixScript(Model.legacyRemoveFixes(subnet), Model.legacyRemoveHeading(subnet))])
+  }
+
+  // The user chose to keep both rules: only the record line goes, with no root.
+  function keepLegacyRules(subnet) {
+    if (legacySubnets.indexOf(subnet) < 0) return
+    fixLaunched = true
+    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", Model.legacyKeepScript(subnet)])
   }
 
   // ---------------------------------------------------------------- pairing

@@ -43,8 +43,9 @@ var MOSH_PORTS = "60000:61000"
 //   <subnet> mosh   the same for the Mosh rule
 //   <subnet> open   the firewall step finished for it: both rules are there,
 //                   Pocket Pair's or ones that were there before
-//   <subnet>        written before 1.2.3: both rules are Pocket
-//                   Pair's and the step finished
+//   <subnet>        written before 1.2.3: the step finished; it does not
+//                   say whether Pocket Pair added either rule, so they are
+//                   removed only when the user chooses that for the subnet
 // A rule's line is written before the rule itself, so whatever this plugin
 // adds is always on record, even when the terminal is closed midway.
 var LAN_SUBNETS = "~/.local/state/pocket-pair/lan-subnets"
@@ -203,7 +204,7 @@ function parseLan(routesText, addrsText) {
 // ends up inside a shell command, so only a canonical private IPv4 subnet is
 // kept. One entry per subnet, in the order first seen: `ssh` and `mosh` say
 // which rules are Pocket Pair's to close, `open` that the firewall step
-// finished there, `legacy` that a line from before 1.2.3 says both.
+// finished there, `legacy` that a line from before 1.2.3 is on record.
 function parseRecord(text) {
   var list = []
   String(text || "").split(",").forEach(function(item) {
@@ -226,9 +227,9 @@ function parseRecord(text) {
   return list
 }
 
-// Whether an entry holds a rule Pocket Pair added, so there is something to close.
+// Whether an entry records a rule as Pocket Pair's, so the close deletes one.
 function ownsRules(entry) {
-  return entry.legacy || entry.ssh || entry.mosh
+  return entry.ssh || entry.mosh
 }
 
 // What the readable SSH server configuration says about signing in. `text` is
@@ -383,7 +384,8 @@ function buildChecks(raw, latestText) {
     lan: lan,
     ufw: parseUfw(raw.ufw),
     // Everything on record, a lone "open" mark included: what closing the
-    // firewall again removes or forgets.
+    // firewall again removes or forgets, and the lines from before 1.2.3 the
+    // user is asked about.
     firewallRecord: record,
     openSubnets: record.map(function(e) { return e.subnet }),
     // The rules are "open" once the firewall step finished for this subnet.
@@ -638,38 +640,90 @@ function closeRuleCmd(subnet, kind) {
     + " was not closed and stays recorded.\"; false; fi; }"
 }
 
-// Closes every rule on record (entries from parseRecord); a lone "open" mark
-// is only forgotten. Each record line is forgotten only once its rule is gone.
-// The "open" mark goes right after the subnet's first rule is verified gone, so
-// for a record written by 1.2.3 or later the panel reads open until a rule was
-// removed and not after. A line from before 1.2.3 stands for both rules and
-// goes last, after both: until both are closed it keeps reading as open, with
-// the close action still offered.
+function closeRuleFix(subnet, kind, forget) {
+  var rule = LAN_RULES[kind]
+  return { id: "fw-" + kind + "-close", cmd: closeRuleCmd(subnet, kind) + (forget ? " && " + forgetLine(subnet + " " + kind) : ""),
+    why: "close " + rule.name + " again for " + subnet,
+    show: "Close " + rule.name + " if it is there (read as root): " + lanRules(subnet)[kind + "Delete"] + (forget ? ", then forget it" : "") }
+}
+
+// Closes every rule on record as Pocket Pair's (entries from parseRecord); a
+// lone "open" mark is only forgotten. Each record line is forgotten only once
+// its rule is gone. The "open" mark goes right after the subnet's first rule is
+// verified gone, so the panel reads open until a rule was removed and not after.
+// A line from before 1.2.3 is left alone: it does not say whether Pocket Pair
+// added either rule, so only the user's explicit choice (legacyRemoveFixes or
+// legacyKeepScript) closes or forgets it.
 function closeFixes(entries) {
   var list = []
   entries.forEach(function(entry) {
     var subnet = entry.subnet
     var first = list.length
     ;["ssh", "mosh"].forEach(function(kind) {
-      if (!entry.legacy && !entry[kind]) return
-      var rule = LAN_RULES[kind]
-      var forget = entry[kind] ? " && " + forgetLine(subnet + " " + kind) : ""
-      list.push({ id: "fw-" + kind + "-close", cmd: closeRuleCmd(subnet, kind) + forget, why: "close " + rule.name + " again for " + subnet,
-        show: "Close " + rule.name + " if it is there (read as root): " + lanRules(subnet)[kind + "Delete"]
-          + (entry[kind] ? ", then forget it" : "") })
+      if (entry[kind]) list.push(closeRuleFix(subnet, kind, true))
     })
     if (entry.open) {
       var forgetOpen = "Forget \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)"
       list.splice(ownsRules(entry) ? first + 1 : first, 0, { id: "fw-open-close", cmd: forgetLine(subnet + " open"),
         why: "mark " + subnet + " as no longer open (no root)",
-        show: ownsRules(entry) ? forgetOpen : forgetOpen + "; no rule is removed, none was Pocket Pair's" })
-    }
-    if (entry.legacy) {
-      list.push({ id: "fw-note-close", cmd: forgetLine(subnet), why: "forget " + subnet + " (no root)",
-        show: "Forget " + subnet + " in " + LAN_SUBNETS + " (no root)" })
+        show: ownsRules(entry) ? forgetOpen
+          : forgetOpen + (entry.legacy ? "; no rule is removed" : "; no rule is removed, none was Pocket Pair's") })
     }
   })
   return list
+}
+
+// The subnets with a line from before 1.2.3, which wait for the user's choice.
+function legacySubnets(entries) {
+  return entries.filter(function(entry) { return entry.legacy }).map(function(entry) { return entry.subnet })
+}
+
+// What the panel says about a line from before 1.2.3, and its two choices.
+// `rules` are the two exact rules, as ufw takes them.
+function legacyChoice(subnet) {
+  var rules = lanRules(subnet)
+  return {
+    notice: "An earlier version of Pocket Pair recorded " + subnet
+      + " without noting whether it added these two firewall rules or found them already there:",
+    rules: [rules.ssh.replace(/^sudo /, ""), rules.mosh.replace(/^sudo /, "")],
+    remove: "Remove both rules\u2026",
+    keep: "Keep both rules, forget the record",
+    confirm: "Remove both rules for " + subnet + " from the firewall, even if you added them yourself?",
+    confirmYes: "Yes, remove both rules",
+    cancel: "Cancel"
+  }
+}
+
+// The user chose to remove both rules of a line from before 1.2.3: each is
+// deleted if it is there, and the line is forgotten only once both are gone.
+// A remove that stops halfway keeps the line, so the choice stays offered.
+function legacyRemoveFixes(subnet) {
+  return [
+    closeRuleFix(subnet, "ssh", false),
+    closeRuleFix(subnet, "mosh", false),
+    { id: "fw-note-close", cmd: forgetLine(subnet), why: "forget " + subnet + " (no root)",
+      show: "Forget " + subnet + " in " + LAN_SUBNETS + " (no root)" }
+  ]
+}
+
+function legacyRemoveHeading(subnet) {
+  return "Pocket Pair will remove both firewall rules for " + subnet + ", as you chose:"
+}
+
+// The user chose to keep both rules of a line from before 1.2.3: the line is
+// forgotten, with no root and no ufw command, and the terminal says how to
+// remove the rules by hand later.
+function legacyKeepScript(subnet) {
+  var rules = lanRules(subnet)
+  var forget = { id: "fw-note-keep", cmd: forgetLine(subnet), why: "forget " + subnet + " (no root)",
+    show: "Forget " + subnet + " in " + LAN_SUBNETS + " (no root); no firewall rule is changed" }
+  return fixScript([forget], "Pocket Pair will keep both firewall rules for " + subnet + " and forget its record:") + " && "
+    + [
+      "Both rules stay in the firewall, and Pocket Pair will not remove them.",
+      "To remove them later by hand:",
+      "  " + rules.sshDelete,
+      "  " + rules.moshDelete
+    ].map(echoLine).join(" && ")
 }
 
 function pendingFixes(checks, mode) {
@@ -840,14 +894,18 @@ function fixPreview(fix) {
   return fix.show !== undefined ? "- " + fix.show : "$ " + fix.cmd
 }
 
+// Shell text that prints `text` exactly, quotes included.
+function echoLine(text) {
+  return "echo '" + String(text).replace(/'/g, "'\\''") + "'"
+}
+
 // A one-line script for the floating terminal: it prints every step before
 // running any of them, then stops at the first failure. `notes` are printed
 // first, for what the user should know before the password prompt.
 function fixScript(fixes, heading, notes) {
-  var say = function(text) { return "echo '" + String(text).replace(/'/g, "'\\''") + "'" }
-  var parts = [say(heading || "Pocket Pair will run:")]
-  ;(notes || []).forEach(function(note) { parts.push(say(note)) })
-  fixes.forEach(function(fix) { parts.push(say("  " + fixPreview(fix))) })
+  var parts = [echoLine(heading || "Pocket Pair will run:")]
+  ;(notes || []).forEach(function(note) { parts.push(echoLine(note)) })
+  fixes.forEach(function(fix) { parts.push(echoLine("  " + fixPreview(fix))) })
   parts.push("echo")
   parts.push(fixes.map(function(fix) { return fix.cmd }).join(" && "))
   return parts.join("; ")
@@ -1026,6 +1084,8 @@ if (typeof module !== "undefined") {
     parseSshPolicy: parseSshPolicy, analyzeSshConfig: analyzeSshConfig, sshCheckFix: sshCheckFix, parseKeyCount: parseKeyCount, keyOnlyFixes: keyOnlyFixes,
     keyOnlyNotes: keyOnlyNotes, fixPreview: fixPreview, canPair: canPair, SSH_DROPIN: SSH_DROPIN, SSH_VERIFY: SSH_VERIFY, SSH_MATCH: SSH_MATCH,
     lanRules: lanRules, firewallFixes: firewallFixes, closeFixes: closeFixes, rememberLine: rememberLine, forgetLine: forgetLine,
+    legacySubnets: legacySubnets, legacyChoice: legacyChoice, legacyRemoveFixes: legacyRemoveFixes,
+    legacyRemoveHeading: legacyRemoveHeading, legacyKeepScript: legacyKeepScript,
     LAN_SUBNETS: LAN_SUBNETS, UFW_RULES: UFW_RULES,
     tailscaleFixes: tailscaleFixes, pairHost: pairHost,
     parseVersion: parseVersion, compareVersions: compareVersions,
