@@ -11,7 +11,7 @@ import "Model.js" as Model
 // that would otherwise keep a link alive.
 //
 // Root never runs from here. The fixes that need it (including the home-network
-// key-only SSH drop-in, the firewall rules and closing them again) are handed to Omarchy's floating terminal, which shows the commands and asks for the
+// key-only SSH drop-in, the firewall rules and closing them again) are handed to Omarchy's floating terminal, which shows the steps and asks for the
 // password itself; this file only notices, by polling, when they worked.
 //
 // The pairing link is an access token. It is read from one line of stdout,
