@@ -624,7 +624,7 @@ test("firewall: with both rules the user's own, closing only forgets the open ma
     assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
     const closed = r.close({ sudoDeny: true })
     assert.equal(closed.rc, 0, closed.out)
-    assert.match(closed.out, /No firewall rule is removed for 192\.168\.1\.0\/24 because none was Pocket Pair's/)
+    assert.match(closed.out, /no rule is removed, none was Pocket Pair's/)
     assert.equal(closed.calls, "")
     assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE])
     assert.deepEqual(r.record(), [])
@@ -1041,6 +1041,7 @@ const everyFix = () => {
   const sets = [
     M.pendingFixes(checks, "lan"), M.keyOnlyFixes(), [M.sshCheckFix()], M.firewallFixes("192.168.1.0/24"),
     M.closeFixes(M.parseRecord("192.168.1.0/24 ssh,192.168.1.0/24 mosh,192.168.1.0/24 open,10.0.0.0/8")), M.tailscaleFixes({ state: "missing" }),
+    M.closeFixes(M.parseRecord("192.168.100.0/24 open")),
     M.pendingFixes(build({ tailscale: "x", ts_prefs: '{"RunSSH": true}' }), "tailscale")
   ]
   return sets.flat()

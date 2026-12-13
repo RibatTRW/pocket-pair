@@ -648,10 +648,9 @@ function closeFixes(entries) {
   entries.forEach(function(entry) {
     var subnet = entry.subnet
     if (entry.open) {
-      var forgetOpen = "\"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)"
+      var forgetOpen = "Forget \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)"
       list.push({ id: "fw-open-close", cmd: forgetLine(subnet + " open"), why: "mark " + subnet + " as no longer open (no root)",
-        show: ownsRules(entry) ? "Forget " + forgetOpen
-          : "No firewall rule is removed for " + subnet + " because none was Pocket Pair's; only forget " + forgetOpen })
+        show: ownsRules(entry) ? forgetOpen : forgetOpen + "; no rule is removed, none was Pocket Pair's" })
     }
     ;["ssh", "mosh"].forEach(function(kind) {
       if (!entry.legacy && !entry[kind]) return
