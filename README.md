@@ -140,7 +140,7 @@ That removes the plugin only. It does not uninstall `moshi-hook`, `mosh`, or und
 
 Runs [`scripts/install-moshi-hook.sh`](scripts/install-moshi-hook.sh). It does what Moshi's installer does, without piping a download into a shell:
 
-- installs a pinned release (currently `v0.4.20`) rather than whatever is latest
+- installs a pinned release (currently `v0.4.82`) rather than whatever is latest
 - downloads `moshi-hook_Linux_<arch>.tar.gz` and `checksums.txt` for that version from `cdn.getmoshi.app`
 - **refuses to install unless the SHA-256 matches** both the hash embedded in the script and `checksums.txt` (Moshi's own script skips the check if the file is missing; this one does not)
 - installs to `~/.local/bin/moshi-hook` (plus a `moshi` alias) and runs `moshi-hook service install` to start the background service
@@ -170,7 +170,7 @@ The panel runs `moshi-hook host setup --json --host <your Tailscale or home-netw
 
 ### Revoke
 
-Press the trash can next to a phone, then the tick to confirm. This removes the phone's key from `~/.ssh/authorized_keys` with `moshi-hook host revoke`. `moshi-hook host list` keeps a revoked pairing with the status `revoked`; Pocket Pair does not show those rows, so the phone leaves the list. A revoked pairing does not count as paired: with none left, the bar glyph stops using the theme accent and the panel offers pairing again.
+Press the trash can next to a phone, then the tick to confirm. This removes the phone's key from `~/.ssh/authorized_keys` with `moshi-hook host revoke`. Up to moshi-hook 0.4.28, `moshi-hook host list` keeps a revoked pairing with the status `revoked`; Pocket Pair does not show those rows, so the phone leaves the list. From the pinned 0.4.82, `host list` reads `authorized_keys`, so a revoked key is simply gone; it also no longer prints `user@host:port`, so each phone is shown by the day it was paired. A revoked pairing does not count as paired: with none left, the bar glyph stops using the theme accent and the panel offers pairing again.
 
 ## Settings
 

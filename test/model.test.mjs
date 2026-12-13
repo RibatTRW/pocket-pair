@@ -116,6 +116,25 @@ test("revoked pairings are not paired phones", () => {
   assert.equal(M.parseHostList("host_0f1e:Ab3d  demo@box:22  SHA256:FAKE").length, 1)
 })
 
+// moshi-hook 0.4.82 lists the keys in authorized_keys instead: id, SHA256
+// fingerprint, "paired" and when. There is no user@host:port, and a revoked key
+// is gone rather than marked, so each row is a paired phone.
+test("host list from moshi-hook 0.4.82 keeps the id and labels the row by its pairing date", () => {
+  const text = "host_0f1e:Kq7R  SHA256:FAKEKq7R  paired 2026-11-29T00:59:42Z\n"
+    + "host_0f1e:Wx5Y  SHA256:FAKEWx5Y  paired 2026-12-01T08:00:00Z\n"
+  assert.deepEqual(M.parseHostList(text), [
+    { id: "host_0f1e:Kq7R", target: "", fingerprint: "SHA256:FAKEKq7R", status: "paired",
+      label: "Paired 2026-11-29" },
+    { id: "host_0f1e:Wx5Y", target: "", fingerprint: "SHA256:FAKEWx5Y", status: "paired",
+      label: "Paired 2026-12-01" }
+  ])
+  assert.deepEqual(M.parseHostList("No host pairings.\n"), [])
+  // Without a readable date the fingerprint still names the row.
+  assert.equal(M.parseHostList("host_0f1e:Kq7R  SHA256:FAKEKq7R  paired")[0].label, "SHA256:FAKEKq7R")
+  // The older list keeps user@host:port as the row's label.
+  assert.equal(M.parseHostList("host_0f1e:Ab3d  demo@box:22  SHA256:FAKE  active")[0].label, "demo@box:22")
+})
+
 test("setup lines", () => {
   assert.equal(M.parseSetupLine("not json"), null)
   const pending = M.parseSetupLine('{"status":"pending","deepLink":"moshi://x"}')

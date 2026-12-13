@@ -801,16 +801,25 @@ function stepDetails(step, checks, mode) {
   }
 }
 
-// `moshi-hook host list`: id, user@host:port, SHA256 fingerprint, status,
-// separated by runs of spaces. `host revoke` keeps the pairing in the list as
-// "revoked", so only the rest are paired phones.
+// `moshi-hook host list`, columns separated by runs of spaces. Up to 0.4.28:
+// id, user@host:port, SHA256 fingerprint, status; `host revoke` keeps the
+// pairing in the list as "revoked", so only the rest are paired phones.
+// 0.4.82 lists authorized_keys instead: id, SHA256 fingerprint, "paired" and
+// the time, with no user@host:port; a revoked key leaves the list.
+// `label` is what the panel shows for the row.
 function parseHostList(text) {
   var hosts = []
   String(text || "").split(/\r?\n/).forEach(function(line) {
     var cols = line.trim().split(/\s+/)
     if (cols.length < 3 || !isHostId(cols[0])) return
+    if (/^SHA256:/.test(cols[1])) {
+      var day = /^(\d{4}-\d{2}-\d{2})/.exec(cols[3] || "")
+      hosts.push({ id: cols[0], target: "", fingerprint: cols[1], status: cols[2],
+        label: day ? "Paired " + day[1] : cols[1] })
+      return
+    }
     if (String(cols[3] || "").toLowerCase() === "revoked") return
-    hosts.push({ id: cols[0], target: cols[1], fingerprint: cols[2], status: cols[3] || "" })
+    hosts.push({ id: cols[0], target: cols[1], fingerprint: cols[2], status: cols[3] || "", label: cols[1] })
   })
   return hosts
 }

@@ -678,7 +678,7 @@ Panel {
                   anchors.rightMargin: Style.spacing.lg
                   anchors.verticalCenter: parent.verticalCenter
                   elide: Text.ElideMiddle
-                  text: hostRow.confirming ? "Revoke this key?" : hostRow.modelData.target
+                  text: hostRow.confirming ? "Revoke this key?" : hostRow.modelData.label
                   color: hostRow.confirming ? Color.urgent : root.textColor
                   font.family: Style.font.family
                   font.pixelSize: Style.font.bodySmall
