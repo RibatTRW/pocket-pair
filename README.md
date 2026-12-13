@@ -14,7 +14,7 @@ Moshi's own installer and `moshi-hook host setup` stop on Omarchy: its install h
 
 ## Screenshots
 
-Every picture and clip below was captured from a throwaway Omarchy shell on a headless output, with a stand-in `moshi-hook`, no network, and made-up values (the phone names, `100.64.0.7` and `omarchy-demo` are fake). The QR in every frame encodes the placeholder text `pocketpair-demo://fake-link-not-a-real-pairing-code`, not a pairing link. No Moshi logo or colours are used; the panel takes its colours from the Omarchy theme.
+Every picture and clip below was captured from a throwaway Omarchy shell on a headless output, with a stand-in `moshi-hook`, no network, and made-up values (the phone names, `100.64.0.7` and `omarchy-demo` are fake). The QR in every frame encodes the placeholder text `pocketpair-demo://fake-link-not-a-real-pairing-code`, not a pairing link. No Moshi logo or colours are used; the panel takes its colours from the Omarchy theme. The pictures were taken with moshi-hook `v0.4.20`; with the pinned release, paired phones are labelled differently (see [Revoke](#revoke)).
 
 ![A short clip: open the panel, press Show QR, the QR appears with its countdown](media/pair-flow.gif)
 
