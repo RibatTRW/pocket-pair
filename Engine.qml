@@ -214,13 +214,13 @@ QtObject {
   }
 
   // Closes the home-network firewall rules again, in the same kind of visible
-  // terminal. Only the rules this plugin recorded opening, whichever network
-  // or mode the panel is in now.
+  // terminal. Only the rules this plugin recorded adding, whichever network
+  // or mode the panel is in now; a rule that was there before is never on record.
   function closeFirewall() {
     if (!canCloseFirewall) return
     fixLaunched = true
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation",
-      Model.fixScript(Model.closeFixes(checks.openSubnets), "Pocket Pair will close the firewall again:")])
+      Model.fixScript(Model.closeFixes(checks.firewallRecord), "Pocket Pair will close the firewall again:")])
   }
 
   // ---------------------------------------------------------------- pairing

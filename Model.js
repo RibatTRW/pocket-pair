@@ -37,10 +37,20 @@ var MODE_LAN = "lan"
 // The ports Moshi needs open on the home network: SSH, and Mosh's UDP range.
 var SSH_PORT = "22"
 var MOSH_PORTS = "60000:61000"
-// One subnet per line, appended by the firewall step once its rules went in
-// and removed by the matching close step. It is the record of what this plugin
-// opened (no root needed to read it back, unlike `ufw status`).
+// The record of what this plugin opened (no root needed to read it back,
+// unlike the firewall's own rules). One entry per line:
+//   <subnet> ssh    Pocket Pair added (or is adding) the SSH rule for it
+//   <subnet> mosh   the same for the Mosh rule
+//   <subnet> open   the firewall step finished for it: both rules are there,
+//                   Pocket Pair's or ones that were there before
+//   <subnet>        written before 1.2.3: both rules are Pocket
+//                   Pair's and the step finished
+// A rule's line is written before the rule itself, so whatever this plugin
+// adds is always on record, even when the terminal is closed midway.
 var LAN_SUBNETS = "~/.local/state/pocket-pair/lan-subnets"
+// Where ufw keeps the rules it was asked to add, one `### tuple ###` line each.
+// Only root can be relied on to read it, so it is read in the terminal steps.
+var UFW_RULES = "/etc/ufw/user.rules"
 
 // The one file Pocket Pair adds to the SSH server's configuration, only in
 // home-network mode. It sorts ahead of the packaged drop-ins, and sshd keeps
@@ -189,12 +199,15 @@ function parseLan(routesText, addrsText) {
   return result
 }
 
-// The recorded subnets arrive comma-joined. Each one ends up inside a shell
-// command, so only a canonical private IPv4 subnet is kept.
-function parseSubnets(text) {
+// The record (LAN_SUBNETS) arrives with its lines comma-joined. Each subnet
+// ends up inside a shell command, so only a canonical private IPv4 subnet is
+// kept. One entry per subnet, in the order first seen: `ssh` and `mosh` say
+// which rules are Pocket Pair's to close, `open` that the firewall step
+// finished there, `legacy` that a line from before 1.2.3 says both.
+function parseRecord(text) {
   var list = []
   String(text || "").split(",").forEach(function(item) {
-    var match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(item.trim())
+    var match = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})(?: (ssh|mosh|open))?$/.exec(item.trim())
     if (!match) return
     var base = ipv4ToInt(match[1])
     var prefix = parseInt(match[2], 10)
@@ -202,9 +215,20 @@ function parseSubnets(text) {
     var size = Math.pow(2, 32 - prefix)
     if (base % size !== 0) return
     var subnet = intToIpv4(base) + "/" + prefix
-    if (list.indexOf(subnet) < 0) list.push(subnet)
+    var entry = list.filter(function(e) { return e.subnet === subnet })[0]
+    if (!entry) {
+      entry = { subnet: subnet, ssh: false, mosh: false, open: false, legacy: false }
+      list.push(entry)
+    }
+    if (match[3]) entry[match[3]] = true
+    else entry.legacy = true
   })
   return list
+}
+
+// Whether an entry holds a rule Pocket Pair added, so there is something to close.
+function ownsRules(entry) {
+  return entry.legacy || entry.ssh || entry.mosh
 }
 
 // What the readable SSH server configuration says about signing in. `text` is
@@ -339,7 +363,8 @@ function buildChecks(raw, latestText) {
   var latest = parseVersion(latestText)
   var present = !!raw.hook_path && version !== ""
   var lan = parseLan(raw.lan_routes, raw.lan_addrs)
-  var openSubnets = parseSubnets(raw.lan_subnets)
+  var record = parseRecord(raw.lan_subnets)
+  var here = record.filter(function(e) { return lan.ok && e.subnet === lan.subnet })[0]
   var sshConf = analyzeSshConfig(raw.ssh_conf)
   var policy = sshConf.policy
   return {
@@ -357,9 +382,12 @@ function buildChecks(raw, latestText) {
     tailscale: parseTailscale(raw.ts_status, raw.ts_prefs, raw.ts_bin),
     lan: lan,
     ufw: parseUfw(raw.ufw),
-    openSubnets: openSubnets,
-    // The rules are "open" once the firewall step recorded this subnet.
-    firewallOpen: lan.ok && openSubnets.indexOf(lan.subnet) >= 0
+    // The recorded entries that hold a rule Pocket Pair added: what closing
+    // the firewall again removes.
+    firewallRecord: record.filter(ownsRules),
+    openSubnets: record.filter(ownsRules).map(function(e) { return e.subnet }),
+    // The rules are "open" once the firewall step finished for this subnet.
+    firewallOpen: !!here && (here.open || here.legacy)
   }
 }
 
@@ -496,19 +524,88 @@ function keyOnlyNotes(checks) {
 
 // The firewall rules for the home network. Every rule says `from <subnet>`;
 // there is deliberately no variant without it.
+var LAN_RULES = {
+  ssh: { name: "SSH", port: SSH_PORT, proto: "tcp" },
+  mosh: { name: "Mosh", port: MOSH_PORTS, proto: "udp" }
+}
+
+function lanRule(subnet, kind) {
+  return "from " + subnet + " to any port " + LAN_RULES[kind].port + " proto " + LAN_RULES[kind].proto
+}
+
 function lanRules(subnet) {
   return {
-    ssh: "sudo ufw allow from " + subnet + " to any port " + SSH_PORT + " proto tcp",
-    mosh: "sudo ufw allow from " + subnet + " to any port " + MOSH_PORTS + " proto udp",
-    sshDelete: "sudo ufw delete allow from " + subnet + " to any port " + SSH_PORT + " proto tcp",
-    moshDelete: "sudo ufw delete allow from " + subnet + " to any port " + MOSH_PORTS + " proto udp",
-    remember: "mkdir -p ~/.local/state/pocket-pair && { grep -qxF " + subnet + " " + LAN_SUBNETS + " 2>/dev/null || echo " + subnet + " >> " + LAN_SUBNETS + "; }",
-    forget: "sed -i \"\\|^" + subnet.replace(/\./g, "\\.") + "\\$|d\" " + LAN_SUBNETS
+    ssh: "sudo ufw allow " + lanRule(subnet, "ssh"),
+    mosh: "sudo ufw allow " + lanRule(subnet, "mosh"),
+    sshDelete: "sudo ufw delete allow " + lanRule(subnet, "ssh"),
+    moshDelete: "sudo ufw delete allow " + lanRule(subnet, "mosh")
+  }
+}
+
+// Adds one line to the record, once, and removes exactly that line. No root.
+function rememberLine(line) {
+  return "mkdir -p ~/.local/state/pocket-pair && { grep -qxF '" + line + "' " + LAN_SUBNETS + " 2>/dev/null || echo '" + line + "' >> " + LAN_SUBNETS + "; }"
+}
+
+function forgetLine(line) {
+  return "sed -i \"\\|^" + line.replace(/\./g, "\\.") + "\\$|d\" " + LAN_SUBNETS
+}
+
+// ufw's own line for a rule like this one in UFW_RULES: this port, protocol and
+// subnet, inbound on no particular interface, with or without a comment.
+// `action` is a pattern: "allow" finds the rule Pocket Pair adds; ANY_ACTION
+// also finds a deny, reject or limit, with or without logging, because ufw
+// treats a rule that differs only in those as the same rule and replaces it.
+var ANY_ACTION = "[a-z_-]+"
+
+function ufwTuple(subnet, kind, action) {
+  var rule = LAN_RULES[kind]
+  return "^### tuple ### " + action + " " + rule.proto + " " + rule.port + " 0\\.0\\.0\\.0/0 any "
+    + subnet.replace(/\./g, "\\.") + " in( |$)"
+}
+
+// Shell tests, run as root, on UFW_RULES. `has` holds only when such a rule is
+// there; `hasNot` only when the file was read and none is. A failed sudo or an
+// unreadable file makes both fail, so it is never taken for "not there".
+function ruleTests(subnet, kind, action) {
+  var pattern = "'" + ufwTuple(subnet, kind, action) + "' " + UFW_RULES
+  return {
+    has: "sudo grep -qE " + pattern,
+    hasNot: "[ \"$(sudo grep -cE " + pattern + ")\" = 0 ]"
+  }
+}
+
+// Opens one rule. A rule for this subnet, port and protocol that is already
+// there and not on record as Pocket Pair's (any action: ufw would replace it)
+// is left exactly as it is and never recorded. Otherwise the rule is recorded
+// first and then added, so it is never in the firewall without being on
+// record; if adding it fails, the record is taken back only when the rule is
+// provably not there. The rule must then show up in UFW_RULES. When the rules
+// cannot be read, nothing is added and the chain stops.
+function openRuleFix(subnet, kind) {
+  var rule = LAN_RULES[kind]
+  var line = subnet + " " + kind
+  var any = ruleTests(subnet, kind, ANY_ACTION)
+  var ours = ruleTests(subnet, kind, "allow")
+  var add = lanRules(subnet)[kind]
+  return {
+    id: "fw-" + kind,
+    cmd: "{ if " + any.hasNot + "; then"
+      + " { " + rememberLine(line) + " || { echo \"Could not write " + LAN_SUBNETS + ", so the " + rule.name + " rule was not added.\"; false; }; }"
+      + " && { " + add + " || { " + any.hasNot + " && " + forgetLine(line) + "; echo \"Adding the " + rule.name + " rule failed, so Pocket Pair stopped."
+      + " If it went in anyway, it stays recorded and closing the firewall again removes it.\"; false; }; }"
+      + " && { " + ours.has + " || { echo \"The " + rule.name + " rule is not in " + UFW_RULES + " after adding it, so Pocket Pair stopped."
+      + " It stays recorded, so closing the firewall again can remove it.\"; false; }; };"
+      + " elif " + any.has + "; then grep -qxF '" + line + "' " + LAN_SUBNETS + " 2>/dev/null"
+      + " || echo \"A firewall rule of your own for " + rule.name + " from " + subnet + " is already there. Pocket Pair leaves it as it is,"
+      + " does not record it, and closing the firewall again will not remove it.\";"
+      + " else echo \"Could not read the firewall rules in " + UFW_RULES + ", so " + rule.name + " was not opened for " + subnet + ".\"; false; fi; }",
+    why: rule.name + " from your home network only",
+    show: rule.name + ": unless a rule for it is already there (read as root), record it, then " + add
   }
 }
 
 function firewallFixes(subnet) {
-  var rules = lanRules(subnet)
   return [
     {
       id: "fw-check",
@@ -516,23 +613,50 @@ function firewallFixes(subnet) {
       why: "make sure SSH accepts keys only before opening it",
       show: SHOW_VERIFY + "; if not, stop before the firewall is opened"
     },
-    { id: "fw-ssh", cmd: rules.ssh, why: "SSH from your home network only" },
-    { id: "fw-mosh", cmd: rules.mosh, why: "Mosh from your home network only" },
-    { id: "fw-note", cmd: rules.remember, why: "remember it is open (no root)",
-      show: "Remember " + subnet + " in " + LAN_SUBNETS + " (no root)" }
+    openRuleFix(subnet, "ssh"),
+    openRuleFix(subnet, "mosh"),
+    { id: "fw-note", cmd: rememberLine(subnet + " open"), why: "remember it is open (no root)",
+      show: "Record \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)" }
   ]
 }
 
-// Closes every recorded subnet; each is forgotten only after both of its
-// deletes succeeded.
-function closeFixes(subnets) {
+// Closes one rule Pocket Pair recorded: deletes it if it is there, and passes
+// only once UFW_RULES was read and it is gone, so a record line that follows
+// it is forgotten only then. A rule already gone (setup stopped before adding
+// it, or it was removed by hand) passes as it is.
+function closeRuleCmd(subnet, kind) {
+  var rule = LAN_RULES[kind]
+  var ours = ruleTests(subnet, kind, "allow")
+  return "{ if " + ours.has + "; then " + lanRules(subnet)[kind + "Delete"]
+    + " && { " + ours.hasNot + " || { echo \"The " + rule.name + " rule for " + subnet + " is still there, so it stays recorded.\"; false; }; };"
+    + " elif ! " + ours.hasNot + "; then echo \"Could not read the firewall rules in " + UFW_RULES + ", so " + rule.name + " for " + subnet
+    + " was not closed and stays recorded.\"; false; fi; }"
+}
+
+// Closes every rule on record (entries from parseRecord). Each record line is
+// forgotten only once its rule is gone. The "open" mark goes first, so a close
+// that stops halfway never leaves the panel saying the firewall is open. A
+// line from before 1.2.3 stands for both rules and goes last, after both.
+function closeFixes(entries) {
   var list = []
-  subnets.forEach(function(subnet) {
-    var rules = lanRules(subnet)
-    list.push({ id: "fw-ssh-close", cmd: rules.sshDelete, why: "close SSH again for " + subnet })
-    list.push({ id: "fw-mosh-close", cmd: rules.moshDelete, why: "close Mosh again for " + subnet })
-    list.push({ id: "fw-note-close", cmd: rules.forget, why: "forget " + subnet + " (no root)",
-      show: "Forget " + subnet + " in " + LAN_SUBNETS + " (no root)" })
+  entries.forEach(function(entry) {
+    var subnet = entry.subnet
+    if (entry.open) {
+      list.push({ id: "fw-open-close", cmd: forgetLine(subnet + " open"), why: "mark " + subnet + " as no longer open (no root)",
+        show: "Forget \"" + subnet + " open\" in " + LAN_SUBNETS + " (no root)" })
+    }
+    ;["ssh", "mosh"].forEach(function(kind) {
+      if (!entry.legacy && !entry[kind]) return
+      var rule = LAN_RULES[kind]
+      var forget = entry[kind] ? " && " + forgetLine(subnet + " " + kind) : ""
+      list.push({ id: "fw-" + kind + "-close", cmd: closeRuleCmd(subnet, kind) + forget, why: "close " + rule.name + " again for " + subnet,
+        show: "Close " + rule.name + " if it is there (read as root): " + lanRules(subnet)[kind + "Delete"]
+          + (entry[kind] ? ", then forget it" : "") })
+    })
+    if (entry.legacy) {
+      list.push({ id: "fw-note-close", cmd: forgetLine(subnet), why: "forget " + subnet + " (no root)",
+        show: "Forget " + subnet + " in " + LAN_SUBNETS + " (no root)" })
+    }
   })
   return list
 }
@@ -887,10 +1011,11 @@ function scrub(text) {
 if (typeof module !== "undefined") {
   module.exports = {
     GLYPHS: GLYPHS, PAIR_SECONDS: PAIR_SECONDS, FIXES: FIXES, MODES: MODES,
-    normalizeMode: normalizeMode, parseLan: parseLan, parseSubnets: parseSubnets, parseUfw: parseUfw,
+    normalizeMode: normalizeMode, parseLan: parseLan, parseRecord: parseRecord, parseUfw: parseUfw,
     parseSshPolicy: parseSshPolicy, analyzeSshConfig: analyzeSshConfig, sshCheckFix: sshCheckFix, parseKeyCount: parseKeyCount, keyOnlyFixes: keyOnlyFixes,
     keyOnlyNotes: keyOnlyNotes, fixPreview: fixPreview, canPair: canPair, SSH_DROPIN: SSH_DROPIN, SSH_VERIFY: SSH_VERIFY, SSH_MATCH: SSH_MATCH,
-    lanRules: lanRules, firewallFixes: firewallFixes, closeFixes: closeFixes,
+    lanRules: lanRules, firewallFixes: firewallFixes, closeFixes: closeFixes, rememberLine: rememberLine, forgetLine: forgetLine,
+    LAN_SUBNETS: LAN_SUBNETS, UFW_RULES: UFW_RULES,
     tailscaleFixes: tailscaleFixes, pairHost: pairHost,
     parseVersion: parseVersion, compareVersions: compareVersions,
     parseCheckOutput: parseCheckOutput, parseTailscale: parseTailscale,

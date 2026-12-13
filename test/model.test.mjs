@@ -31,6 +31,46 @@ const VERIFY_FW = VERIFY + ' || { echo "SSH does not accept keys only (or a file
 const VERIFY_START = VERIFY + ' || { echo "SSH could not be verified as keys only (a file it could not read, or a Match block that touches sign-in), so it was not started."; false; }'
 const DROPIN = "/etc/ssh/sshd_config.d/10-pocket-pair-keyonly.conf"
 
+// Every ufw command inside a step's shell text, one per line.
+const ufwCommands = cmd => (cmd.match(/\bufw (delete )?allow from \S+ to any port \S+ proto (tcp|udp)/g) || []).join("\n")
+
+// A stand-in ufw with ufw 0.36's own rules (backend_iptables.set_rule,
+// UFWRule.match): it keeps `### tuple ###` lines in $FAKE_UFW_RULES; a rule
+// equal in all but action, logging or comment is replaced ("Rule updated"),
+// an exact one is skipped, and deleting one that is not there exits 0. Every
+// call is logged to $FAKE_UFW_CALLS. FAKE_UFW_FAIL fails a call without
+// writing; FAKE_UFW_CRASH fails after writing; FAKE_UFW_HUP hangs up the
+// terminal (the calling shell) before, or with " after", after writing.
+const FAKE_UFW = `#!/usr/bin/env node
+const fs = require("fs")
+const file = process.env.FAKE_UFW_RULES
+const args = process.argv.slice(2)
+fs.appendFileSync(process.env.FAKE_UFW_CALLS, "ufw " + args.join(" ") + "\\n")
+const del = args[0] === "delete"
+const m = /^(allow|deny|reject|limit) from (\\S+) to any port (\\S+) proto (tcp|udp)$/.exec((del ? args.slice(1) : args).join(" "))
+if (!m) { console.error("fake ufw: unexpected " + args.join(" ")); process.exit(98) }
+const [, action, src, port, proto] = m
+const op = (del ? "delete " : "allow ") + port
+const has = name => (process.env[name] || "").split(",").includes(op)
+const hup = () => { process.kill(process.ppid, "SIGHUP"); process.exit(1) }
+if (has("FAKE_UFW_FAIL")) { console.error("ERROR: simulated ufw failure"); process.exit(1) }
+if (has("FAKE_UFW_HUP")) hup()
+const lines = fs.readFileSync(file, "utf8").split("\\n")
+const key = [proto, port, "0.0.0.0/0", "any", src, "in"].join(" ")
+const idx = lines.findIndex(l => { const f = l.split(" "); return l.startsWith("### tuple ### ") && !f[3].includes(":") && f.slice(4, 10).join(" ") === key && (f.length === 10 || f[10].startsWith("comment=")) })
+const ours = "### tuple ### " + action + " " + key
+if (del) {
+  if (idx < 0 || lines[idx].split(" ")[3] !== action) { console.log("Could not delete non-existent rule"); process.exit(0) }
+  lines.splice(idx, 1); console.log("Rule deleted")
+} else if (idx >= 0) {
+  if (lines[idx] === ours) { console.log("Skipping adding existing rule"); process.exit(0) }
+  lines[idx] = ours; console.log("Rule updated")
+} else { lines.push(ours); console.log("Rule added") }
+fs.writeFileSync(file, lines.join("\\n"))
+if ((process.env.FAKE_UFW_HUP || "").split(",").includes(op + " after")) hup()
+if (has("FAKE_UFW_CRASH")) { console.error("ERROR: simulated failure after writing"); process.exit(1) }
+`
+
 test("versions parse and compare", () => {
   assert.equal(M.parseVersion("moshi-hook version 0.4.15"), "0.4.15")
   assert.equal(M.parseVersion("v0.4.20\n"), "0.4.20")
@@ -254,12 +294,12 @@ test("lan mode: the firewall step has the exact scoped commands", () => {
   const step = M.nextStep(build({}), [], "lan")
   assert.equal(step.kind, "fix")
   assert.equal(step.label, "Open firewall for your home network")
-  assert.deepEqual(step.fixes.map(f => f.cmd), [
-    VERIFY_FW,
-    "sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp",
-    "sudo ufw allow from 192.168.1.0/24 to any port 60000:61000 proto udp",
-    "mkdir -p ~/.local/state/pocket-pair && { grep -qxF 192.168.1.0/24 ~/.local/state/pocket-pair/lan-subnets 2>/dev/null || echo 192.168.1.0/24 >> ~/.local/state/pocket-pair/lan-subnets; }"
-  ])
+  assert.deepEqual(step.fixes.map(f => f.id), ["fw-check", "fw-ssh", "fw-mosh", "fw-note"])
+  assert.equal(step.fixes[0].cmd, VERIFY_FW)
+  assert.equal(ufwCommands(step.fixes[1].cmd), "ufw allow from 192.168.1.0/24 to any port 22 proto tcp")
+  assert.equal(ufwCommands(step.fixes[2].cmd), "ufw allow from 192.168.1.0/24 to any port 60000:61000 proto udp")
+  assert.equal(step.fixes[3].cmd,
+    "mkdir -p ~/.local/state/pocket-pair && { grep -qxF '192.168.1.0/24 open' ~/.local/state/pocket-pair/lan-subnets 2>/dev/null || echo '192.168.1.0/24 open' >> ~/.local/state/pocket-pair/lan-subnets; }")
 })
 
 test("lan mode: fix steps come before the firewall rules, and only what is missing", () => {
@@ -272,49 +312,66 @@ test("lan mode: fix steps come before the firewall rules, and only what is missi
 
 test("lan firewall: already opened for this subnet, ufw off, or ufw missing needs no step", () => {
   assert.equal(M.nextStep(build({ lan_subnets: "192.168.1.0/24" }), [], "lan").kind, "pair")
+  assert.equal(M.nextStep(build({ lan_subnets: "192.168.1.0/24 open" }), [], "lan").kind, "pair")
   assert.equal(M.nextStep(build({ ufw: "inactive" }), [], "lan").kind, "pair")
   assert.equal(M.nextStep(build({ ufw: "missing" }), [], "lan").kind, "pair")
   // A note for a different network does not count.
   assert.equal(M.nextStep(build({ lan_subnets: "10.0.0.0/24" }), [], "lan").kind, "fix")
+  // Rules on record without the "open" mark: the step stopped midway, so it is offered again.
+  assert.equal(M.nextStep(build({ lan_subnets: "192.168.1.0/24 ssh,192.168.1.0/24 mosh" }), [], "lan").kind, "fix")
 })
 
 test("every ufw command is scoped to a subnet; none opens to everyone or forwards ports", () => {
   const rules = M.lanRules("192.168.1.0/24")
   const all = [rules.ssh, rules.mosh, rules.sshDelete, rules.moshDelete]
   for (const cmd of all) assert.match(cmd, /^sudo ufw (delete )?allow from 192\.168\.1\.0\/24 to any port /)
-  const everything = [
-    ...M.firewallFixes("192.168.1.0/24"), ...M.closeFixes(["192.168.1.0/24"]),
+  const fixes = [
+    ...M.firewallFixes("192.168.1.0/24"), ...M.closeFixes(M.parseRecord("192.168.1.0/24,192.168.1.0/24 ssh,192.168.1.0/24 mosh")),
     ...M.tailscaleFixes({ state: "missing" })
-  ].map(f => f.cmd).join("\n")
+  ]
+  const ufw = fixes.map(f => ufwCommands(f.cmd)).filter(Boolean).join("\n").split("\n")
+  assert.equal(ufw.length, 4)
+  for (const cmd of ufw) assert.match(cmd, /^ufw (delete )?allow from 192\.168\.1\.0\/24 to any port (22 proto tcp|60000:61000 proto udp)$/)
+  const everything = fixes.map(f => f.cmd).join("\n")
   assert.doesNotMatch(everything.replace(M.SSH_MATCH, ""), /upnp|forward|iptables|sshd_config|sudoers|ufw (disable|reset)/i)
   assert.doesNotMatch(everything, /ufw allow (22|60000)/)
 })
 
-test("close the firewall again deletes every recorded subnet's rules and forgets each", () => {
-  const fixes = M.closeFixes(["192.168.1.0/24", "192.168.50.0/24"])
-  assert.deepEqual(fixes.map(f => f.cmd), [
-    "sudo ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp",
-    "sudo ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp",
-    'sed -i "\\|^192\\.168\\.1\\.0/24\\$|d" ~/.local/state/pocket-pair/lan-subnets',
-    "sudo ufw delete allow from 192.168.50.0/24 to any port 22 proto tcp",
-    "sudo ufw delete allow from 192.168.50.0/24 to any port 60000:61000 proto udp",
-    'sed -i "\\|^192\\.168\\.50\\.0/24\\$|d" ~/.local/state/pocket-pair/lan-subnets'
+test("close the firewall again: the open mark first, then each recorded rule, each forgotten after it", () => {
+  const fixes = M.closeFixes(M.parseRecord("192.168.1.0/24 ssh,192.168.1.0/24 mosh,192.168.1.0/24 open,192.168.50.0/24"))
+  assert.deepEqual(fixes.map(f => f.id), ["fw-open-close", "fw-ssh-close", "fw-mosh-close", "fw-ssh-close", "fw-mosh-close", "fw-note-close"])
+  assert.equal(fixes[0].cmd, 'sed -i "\\|^192\\.168\\.1\\.0/24 open\\$|d" ~/.local/state/pocket-pair/lan-subnets')
+  assert.ok(fixes[1].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 ssh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
+  assert.ok(fixes[2].cmd.endsWith(' && sed -i "\\|^192\\.168\\.1\\.0/24 mosh\\$|d" ~/.local/state/pocket-pair/lan-subnets'))
+  // A line from before 1.2.3 stands for both rules, and is forgotten once, after both.
+  assert.doesNotMatch(fixes[3].cmd + fixes[4].cmd, /sed -i/)
+  assert.equal(fixes[5].cmd, 'sed -i "\\|^192\\.168\\.50\\.0/24\\$|d" ~/.local/state/pocket-pair/lan-subnets')
+  assert.deepEqual(fixes.map(f => ufwCommands(f.cmd)).filter(Boolean), [
+    "ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp",
+    "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp",
+    "ufw delete allow from 192.168.50.0/24 to any port 22 proto tcp",
+    "ufw delete allow from 192.168.50.0/24 to any port 60000:61000 proto udp"
   ])
   const script = M.fixScript(fixes, "Pocket Pair will close the firewall again:")
   assert.match(script, /^echo 'Pocket Pair will close the firewall again:'/)
   assert.ok(script.endsWith(fixes.map(f => f.cmd).join(" && ")))
 })
 
-test("the record is a real list: remember appends once, forget removes only that subnet", () => {
+test("the record is a real list: remember appends once, forget removes only that line", () => {
   const dir = mkdtempSync(join(tmpdir(), "pp-"))
   const run = cmd => execFileSync("bash", ["-c", cmd], { env: { ...process.env, HOME: dir } })
   const read = () => readFileSync(join(dir, ".local/state/pocket-pair/lan-subnets"), "utf8")
   try {
-    for (const subnet of ["192.168.1.0/24", "192.168.50.0/24", "192.168.1.0/24"]) run(M.lanRules(subnet).remember)
-    assert.equal(read(), "192.168.1.0/24\n192.168.50.0/24\n")
-    run(M.lanRules("192.168.1.0/24").forget)
-    assert.equal(read(), "192.168.50.0/24\n")
-    run(M.lanRules("192.168.50.0/24").forget)
+    mkdirSync(join(dir, ".local/state/pocket-pair"), { recursive: true })
+    writeFileSync(join(dir, ".local/state/pocket-pair/lan-subnets"), "192.168.1.0/24\n")
+    for (const line of ["192.168.1.0/24 ssh", "192.168.50.0/24 mosh", "192.168.1.0/24 ssh", "192.168.1.0/24 open"]) run(M.rememberLine(line))
+    assert.equal(read(), "192.168.1.0/24\n192.168.1.0/24 ssh\n192.168.50.0/24 mosh\n192.168.1.0/24 open\n")
+    run(M.forgetLine("192.168.1.0/24"))
+    assert.equal(read(), "192.168.1.0/24 ssh\n192.168.50.0/24 mosh\n192.168.1.0/24 open\n")
+    run(M.forgetLine("192.168.1.0/24 ssh"))
+    assert.equal(read(), "192.168.50.0/24 mosh\n192.168.1.0/24 open\n")
+    run(M.forgetLine("192.168.50.0/24 mosh"))
+    run(M.forgetLine("192.168.1.0/24 open"))
     assert.equal(read(), "")
   } finally { rmSync(dir, { recursive: true }) }
 })
@@ -323,7 +380,8 @@ test("open, then switch to Tailscale: the record still offers closing it", () =>
   const checks = build({ lan_subnets: "192.168.1.0/24" })
   assert.deepEqual(checks.openSubnets, ["192.168.1.0/24"])
   assert.equal(M.nextStep(checks, [], "tailscale").kind, "pair")
-  assert.deepEqual(M.closeFixes(checks.openSubnets).map(f => f.id), ["fw-ssh-close", "fw-mosh-close", "fw-note-close"])
+  // A record from before 1.2.3 is closed exactly as before: both rules, then the line.
+  assert.deepEqual(M.closeFixes(checks.firewallRecord).map(f => f.id), ["fw-ssh-close", "fw-mosh-close", "fw-note-close"])
 })
 
 test("open, then change network: the old subnet stays recorded and the new one is opened too", () => {
@@ -335,18 +393,267 @@ test("open, then change network: the old subnet stays recorded and the new one i
   assert.equal(step.kind, "fix")
   assert.match(step.fixes[1].cmd, /from 192\.168\.50\.0\/24/)
   assert.match(step.fixes[3].cmd, />> /)
-  assert.deepEqual(build({ ...other, lan_subnets: "192.168.1.0/24,192.168.50.0/24" }).openSubnets,
+  assert.deepEqual(build({ ...other, lan_subnets: "192.168.1.0/24,192.168.50.0/24 ssh,192.168.50.0/24 open" }).openSubnets,
     ["192.168.1.0/24", "192.168.50.0/24"])
 })
 
-test("recorded subnets that are not canonical private subnets are dropped", () => {
-  assert.deepEqual(M.parseSubnets("192.168.1.0/24,8.8.8.0/24,192.168.1.5/24,0.0.0.0/0,10.0.0.0/8,10.0.0.0/24;rm,x"), ["192.168.1.0/24", "10.0.0.0/8"])
-  assert.deepEqual(M.parseSubnets(""), [])
+test("the record: lines that are not a canonical private subnet, or an unknown word, are dropped", () => {
+  assert.deepEqual(M.parseRecord("192.168.1.0/24,8.8.8.0/24,192.168.1.5/24,0.0.0.0/0,10.0.0.0/8,10.0.0.0/24;rm,x,10.0.0.0/8 all,8.8.8.0/24 ssh")
+    .map(e => e.subnet), ["192.168.1.0/24", "10.0.0.0/8"])
+  assert.deepEqual(M.parseRecord(""), [])
+  assert.deepEqual(M.parseRecord("192.168.1.0/24 mosh,192.168.1.0/24 open"),
+    [{ subnet: "192.168.1.0/24", ssh: false, mosh: true, open: true, legacy: false }])
+  // Only the "open" mark (both rules were the user's own): open, but nothing to close.
+  const mine = build({ lan_subnets: "192.168.1.0/24 open" })
+  assert.equal(mine.firewallOpen, true)
+  assert.deepEqual(mine.openSubnets, [])
+  assert.deepEqual(mine.firewallRecord, [])
 })
 
 test("firewall command text for a firewall step is shown before it runs", () => {
   const script = M.fixScript(M.nextStep(build({}), [], "lan").fixes)
-  assert.ok(script.indexOf("echo '  $ sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp'") < script.indexOf(" && sudo ufw"))
+  const shown = "echo '  - SSH: unless a rule for it is already there (read as root), record it, then sudo ufw allow from 192.168.1.0/24 to any port 22 proto tcp'"
+  assert.ok(script.includes(shown))
+  assert.ok(script.indexOf(shown) < script.indexOf(" && { if "))
+})
+
+// The firewall steps run for real against a stand-in ufw (FAKE_UFW) and sudo
+// in a throwaway directory: /etc paths map under it and HOME is it, so the
+// record is its own. `fail`, `hup` and `crash` pick an "allow 22", "delete
+// 60000:61000" and so on for the stand-in ufw to fail, to hang up the terminal
+// on, or to fail after writing the rule. `sudoDeny` makes sudo refuse.
+function firewallRig({ rules = [], record } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "pp-ufw-"))
+  const bin = join(dir, "bin")
+  mkdirSync(bin)
+  mkdirSync(join(dir, "etc/ufw"), { recursive: true })
+  writeFileSync(join(dir, "etc/ufw/user.rules"), "*filter\n### RULES ###\n" + rules.map(r => "\n### tuple ### " + r + "\n").join(""))
+  writeFileSync(join(bin, "ufw"), FAKE_UFW, { mode: 0o755 })
+  writeFileSync(join(bin, "sudo"), `#!/bin/bash\n[ -n "$FAKE_SUDO_DENY" ] && { echo "sudo: a password is required" >&2; exit 1; }\n`
+    + `args=(); for a in "$@"; do case $a in /etc/*) args+=("${dir}$a");; *) args+=("$a");; esac; done\n`
+    + `case \${args[0]} in grep|ufw) exec "\${args[@]}";; *) echo "unexpected sudo $*" >&2; exit 99;; esac\n`, { mode: 0o755 })
+  const recordFile = join(dir, ".local/state/pocket-pair/lan-subnets")
+  if (record !== undefined) {
+    mkdirSync(join(dir, ".local/state/pocket-pair"), { recursive: true })
+    writeFileSync(recordFile, record)
+  }
+  const env = { ...process.env, HOME: dir, PATH: bin + ":" + process.env.PATH, FAKE_UFW_RULES: join(dir, "etc/ufw/user.rules"), FAKE_UFW_CALLS: join(dir, "calls") }
+  const rig = {
+    dir,
+    run(fixes, { fail = "", hup = "", crash = "", sudoDeny = false } = {}) {
+      try {
+        execFileSync("rm", ["-f", join(dir, "calls")])
+        const out = execFileSync("bash", ["-c", M.fixScript(fixes)], {
+          env: { ...env, FAKE_UFW_FAIL: fail, FAKE_UFW_HUP: hup, FAKE_UFW_CRASH: crash, FAKE_SUDO_DENY: sudoDeny ? "1" : "" }, stdio: ["ignore", "pipe", "pipe"] })
+        return { rc: 0, out: out.toString(), calls: rig.calls() }
+      } catch (e) { return { rc: e.status, signal: e.signal, out: e.stdout.toString() + e.stderr.toString(), calls: rig.calls() } }
+    },
+    rules: () => readFileSync(join(dir, "etc/ufw/user.rules"), "utf8").split("\n").filter(l => l.startsWith("### tuple ### ")).map(l => l.slice(14)),
+    record: () => existsSync(recordFile) ? readFileSync(recordFile, "utf8").split("\n").filter(Boolean) : [],
+    calls: () => existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8") : "",
+    // What the panel reads back: the check script's own line for the record.
+    checks: () => build({ lan_subnets: execFileSync("bash", ["-c", 'paste -sd, "$HOME/.local/state/pocket-pair/lan-subnets" 2>/dev/null || true'], { env }).toString().trim() }),
+    open: (subnet = "192.168.1.0/24", opts) => rig.run(M.firewallFixes(subnet).slice(1), opts),
+    close: (opts) => rig.run(M.closeFixes(rig.checks().firewallRecord), opts),
+    done: () => rmSync(dir, { recursive: true })
+  }
+  return rig
+}
+
+const SSH_RULE = "allow tcp 22 0.0.0.0/0 any 192.168.1.0/24 in"
+const MOSH_RULE = "allow udp 60000:61000 0.0.0.0/0 any 192.168.1.0/24 in"
+
+test("firewall: the normal path adds both rules, records each, then marks the subnet open; a rerun changes nothing", () => {
+  const r = firewallRig()
+  try {
+    const first = r.open()
+    assert.equal(first.rc, 0, first.out)
+    assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open"])
+    assert.equal(r.checks().firewallOpen, true)
+    assert.equal(M.nextStep(r.checks(), [], "lan").kind, "pair")
+    const again = r.open()
+    assert.equal(again.rc, 0, again.out)
+    assert.equal(again.calls, "")
+    assert.doesNotMatch(again.out, /of your own/)
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open"])
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+    assert.equal(r.checks().firewallOpen, false)
+    assert.deepEqual(r.checks().openSubnets, [])
+  } finally { r.done() }
+})
+
+test("firewall: the second rule fails after the first went in; the first stays on record and close removes it", () => {
+  const r = firewallRig()
+  try {
+    const res = r.open(undefined, { fail: "allow 60000:61000" })
+    assert.notEqual(res.rc, 0)
+    assert.match(res.out, /Adding the Mosh rule failed, so Pocket Pair stopped/)
+    assert.deepEqual(r.rules(), [SSH_RULE])
+    // The Mosh line was taken back (its rule is provably not there); the SSH one stays.
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh"])
+    const checks = r.checks()
+    assert.equal(checks.firewallOpen, false)
+    assert.deepEqual(checks.openSubnets, ["192.168.1.0/24"])
+    assert.equal(M.nextStep(checks, [], "lan").label, "Open firewall for your home network")
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.equal(closed.calls, "ufw delete allow from 192.168.1.0/24 to any port 22 proto tcp\n")
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("firewall: a ufw that fails after writing the rule keeps it on record", () => {
+  const r = firewallRig()
+  try {
+    const res = r.open(undefined, { crash: "allow 22" })
+    assert.notEqual(res.rc, 0)
+    assert.deepEqual(r.rules(), [SSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh"])
+    assert.equal(r.close().rc, 0)
+    assert.deepEqual(r.rules(), [])
+  } finally { r.done() }
+})
+
+test("firewall: when the record cannot be written, no rule is added", () => {
+  const r = firewallRig()
+  try {
+    mkdirSync(join(r.dir, ".local/state/pocket-pair/lan-subnets"), { recursive: true })
+    const res = r.open()
+    assert.notEqual(res.rc, 0)
+    assert.match(res.out, /Could not write ~\/\.local\/state\/pocket-pair\/lan-subnets, so the SSH rule was not added/)
+    assert.equal(res.calls, "")
+    assert.deepEqual(r.rules(), [])
+  } finally { r.done() }
+})
+
+test("firewall: the terminal closed midway leaves every rule Pocket Pair may have added on record", () => {
+  for (const [hup, rules] of [["allow 22", []], ["allow 22 after", [SSH_RULE]], ["allow 60000:61000 after", [SSH_RULE, MOSH_RULE]]]) {
+    const r = firewallRig()
+    try {
+      const res = r.open(undefined, { hup })
+      assert.equal(res.signal, "SIGHUP", hup)
+      assert.deepEqual(r.rules(), rules, hup)
+      const owned = r.checks().firewallRecord
+      assert.equal(owned.length, 1, hup)
+      for (const rule of rules) assert.ok(owned[0][rule.startsWith("allow tcp") ? "ssh" : "mosh"], hup + ": " + rule + " is on record")
+      assert.equal(r.checks().firewallOpen, false, hup)
+      // Close tolerates a recorded rule that never went in, and forgets it.
+      const closed = r.close()
+      assert.equal(closed.rc, 0, closed.out)
+      assert.deepEqual(r.rules(), [], hup)
+      assert.deepEqual(r.record(), [], hup)
+    } finally { r.done() }
+  }
+  // Or the step is simply run again: what is on record is kept, the rest added.
+  const r = firewallRig()
+  try {
+    r.open(undefined, { hup: "allow 22" })
+    const again = r.open()
+    assert.equal(again.rc, 0, again.out)
+    assert.deepEqual(r.rules(), [SSH_RULE, MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open"])
+  } finally { r.done() }
+})
+
+test("firewall: a rule of the user's own for the same subnet and port is never recorded, changed, or removed", () => {
+  for (const mine of [SSH_RULE, SSH_RULE + " comment=6d696e65", "limit tcp 22 0.0.0.0/0 any 192.168.1.0/24 in", "deny tcp 22 0.0.0.0/0 any 192.168.1.0/24 in",
+    "allow_log tcp 22 0.0.0.0/0 any 192.168.1.0/24 in"]) {
+    const r = firewallRig({ rules: [mine] })
+    try {
+      const res = r.open()
+      assert.equal(res.rc, 0, res.out)
+      assert.match(res.out, /A firewall rule of your own for SSH from 192\.168\.1\.0\/24 is already there/, mine)
+      assert.equal(res.calls, "ufw allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n", mine)
+      assert.deepEqual(r.rules(), [mine, MOSH_RULE], mine)
+      assert.deepEqual(r.record(), ["192.168.1.0/24 mosh", "192.168.1.0/24 open"], mine)
+      assert.equal(r.checks().firewallOpen, true, mine)
+      const closed = r.close()
+      assert.equal(closed.rc, 0, closed.out)
+      assert.equal(closed.calls, "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n", mine)
+      assert.deepEqual(r.rules(), [mine], mine)
+      assert.deepEqual(r.record(), [], mine)
+    } finally { r.done() }
+  }
+  // A similar rule that ufw keeps apart (another interface, another subnet) is not the user's copy of this one.
+  const r = firewallRig({ rules: ["allow tcp 22 0.0.0.0/0 any 192.168.1.0/24 in_wlan0", "allow tcp 22 0.0.0.0/0 any 192.168.10.0/24 in"] })
+  try {
+    assert.equal(r.open().rc, 0)
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open"])
+  } finally { r.done() }
+})
+
+test("firewall: rules that cannot be read stop the step before anything is added or recorded", () => {
+  for (const how of ["missing", "sudo"]) {
+    const r = firewallRig()
+    try {
+      if (how === "missing") rmSync(join(r.dir, "etc/ufw/user.rules"))
+      const res = r.open(undefined, { sudoDeny: how === "sudo" })
+      assert.notEqual(res.rc, 0, how)
+      assert.match(res.out, /Could not read the firewall rules in \/etc\/ufw\/user\.rules, so SSH was not opened for 192\.168\.1\.0\/24/, how)
+      assert.equal(res.calls, "", how)
+      assert.deepEqual(r.record(), [], how)
+    } finally { r.done() }
+  }
+})
+
+test("firewall: a record from before 1.2.3 is closed as before, both rules, and forgotten only after both are gone", () => {
+  const r = firewallRig({ rules: [SSH_RULE, MOSH_RULE], record: "192.168.1.0/24\n" })
+  try {
+    assert.equal(r.checks().firewallOpen, true)
+    const failed = r.close({ fail: "delete 60000:61000" })
+    assert.notEqual(failed.rc, 0)
+    assert.deepEqual(r.rules(), [MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24"])
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24"])
+    // Closing again skips the SSH rule that is already gone.
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.equal(closed.calls, "ufw delete allow from 192.168.1.0/24 to any port 60000:61000 proto udp\n")
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("firewall: when one delete fails, that rule stays on record and is offered again", () => {
+  const r = firewallRig()
+  try {
+    assert.equal(r.open().rc, 0)
+    const failed = r.close({ fail: "delete 60000:61000" })
+    assert.notEqual(failed.rc, 0)
+    assert.deepEqual(r.rules(), [MOSH_RULE])
+    assert.deepEqual(r.record(), ["192.168.1.0/24 mosh"])
+    const checks = r.checks()
+    assert.equal(checks.firewallOpen, false)
+    assert.deepEqual(checks.openSubnets, ["192.168.1.0/24"])
+    assert.deepEqual(M.closeFixes(checks.firewallRecord).map(f => f.id), ["fw-mosh-close"])
+    // Unreadable rules: nothing is closed or forgotten.
+    const blind = r.close({ sudoDeny: true })
+    assert.notEqual(blind.rc, 0)
+    assert.match(blind.out, /so Mosh for 192\.168\.1\.0\/24 was not closed and stays recorded/)
+    assert.deepEqual(r.record(), ["192.168.1.0/24 mosh"])
+    assert.equal(r.close().rc, 0)
+    assert.deepEqual(r.rules(), [])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
+})
+
+test("firewall: two subnets are recorded side by side and both are closed", () => {
+  const r = firewallRig({ rules: ["allow tcp 22 0.0.0.0/0 any 10.0.0.0/24 in"] })
+  try {
+    assert.equal(r.open("192.168.1.0/24").rc, 0)
+    assert.equal(r.open("10.0.0.0/24").rc, 0)
+    assert.deepEqual(r.record(), ["192.168.1.0/24 ssh", "192.168.1.0/24 mosh", "192.168.1.0/24 open", "10.0.0.0/24 mosh", "10.0.0.0/24 open"])
+    assert.deepEqual(r.checks().openSubnets, ["192.168.1.0/24", "10.0.0.0/24"])
+    const closed = r.close()
+    assert.equal(closed.rc, 0, closed.out)
+    assert.deepEqual(r.rules(), ["allow tcp 22 0.0.0.0/0 any 10.0.0.0/24 in"])
+    assert.deepEqual(r.record(), [])
+  } finally { r.done() }
 })
 
 test("tailscale mode never asks for firewall changes", () => {
@@ -577,7 +884,7 @@ test("the firewall step checks sshd -T first, so stale panel state cannot open i
   const fixes = M.firewallFixes("192.168.1.0/24")
   assert.equal(fixes[0].cmd, VERIFY_FW)
   const script = M.fixScript(fixes)
-  assert.ok(script.indexOf(VERIFY_FW + " && sudo ufw allow") > 0)
+  assert.ok(script.indexOf(VERIFY_FW + " && { if ") > 0)
 })
 
 test("missing authorized keys: the step says nobody can sign in until the phone pairs; counts never show keys", () => {
@@ -626,6 +933,8 @@ function runKeyOnlyFix({ effective, testRc = 0, active = true, preexisting = fal
   try {
     mkdirSync(bin)
     mkdirSync(join(dir, "etc/ssh/sshd_config.d"), { recursive: true })
+    mkdirSync(join(dir, "etc/ufw"))
+    writeFileSync(join(dir, "etc/ufw/user.rules"), "*filter\n### RULES ###\n")
     writeFileSync(join(dir, "effective"), effective)
     writeFileSync(join(dir, "etc/ssh/sshd_config"), sshdConfig)
     for (const [name, body] of Object.entries(files)) {
@@ -634,16 +943,17 @@ function runKeyOnlyFix({ effective, testRc = 0, active = true, preexisting = fal
     }
     if (preexisting) writeFileSync(join(dir, "etc/ssh/sshd_config.d/10-pocket-pair-keyonly.conf"), "old\n")
     write("sudo", `#!/bin/bash\nshopt -s nullglob\nargs=(); for a in "$@"; do case "$a" in /etc/*) for m in ${dir}$a; do [ -e "$m" ] || [ "\${args[0]:-}" != awk ] && args+=("$m"); done;; *) args+=("$a");; esac; done\n`
-      + `case "\${args[0]}" in install|rm|sshd|systemctl|ufw|bash) exec "\${args[@]}";; *) echo "unexpected sudo $*" >&2; exit 99;; esac\n`)
+      + `case "\${args[0]}" in install|rm|sshd|systemctl|ufw|bash|grep) exec "\${args[@]}";; *) echo "unexpected sudo $*" >&2; exit 99;; esac\n`)
     write("sshd", FAKE_BIN_SSHD_T)
-    write("ufw", `#!/bin/bash\necho "ufw $*" >> "${dir}/calls"\n`)
+    write("ufw", FAKE_UFW)
     write("systemctl", `#!/bin/bash\necho "systemctl $*" >> "${dir}/calls"\n`
       + `[ "$1" = is-active ] && exit ${active ? 0 : 3}\nexit 0\n`)
     const script = M.fixScript(fixes)
     let rc = 0, out = ""
     try {
       out = execFileSync("bash", ["-c", script], {
-        env: { ...process.env, HOME: dir, PATH: bin + ":" + process.env.PATH, FAKE_SSHD_T_OUT: join(dir, "effective"), FAKE_SSHD_T_RC: String(testRc) },
+        env: { ...process.env, HOME: dir, PATH: bin + ":" + process.env.PATH, FAKE_SSHD_T_OUT: join(dir, "effective"), FAKE_SSHD_T_RC: String(testRc),
+          FAKE_UFW_RULES: join(dir, "etc/ufw/user.rules"), FAKE_UFW_CALLS: join(dir, "calls") },
         stdio: ["ignore", "pipe", "pipe"]
       }).toString()
     } catch (e) { rc = e.status; out = e.stdout.toString() + e.stderr.toString() }
@@ -685,7 +995,7 @@ const everyFix = () => {
   const checks = build({ ssh_conf: PASSWORDS, sshd: "inactive", mosh: "no" })
   const sets = [
     M.pendingFixes(checks, "lan"), M.keyOnlyFixes(), [M.sshCheckFix()], M.firewallFixes("192.168.1.0/24"),
-    M.closeFixes(["192.168.1.0/24", "10.0.0.0/8"]), M.tailscaleFixes({ state: "missing" }),
+    M.closeFixes(M.parseRecord("192.168.1.0/24 ssh,192.168.1.0/24 mosh,192.168.1.0/24 open,10.0.0.0/8")), M.tailscaleFixes({ state: "missing" }),
     M.pendingFixes(build({ tailscale: "x", ts_prefs: '{"RunSSH": true}' }), "tailscale")
   ]
   return sets.flat()
